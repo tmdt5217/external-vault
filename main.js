@@ -75,6 +75,8 @@ const LOG = '[external-vault]';
 
 /** 超过这个数量的外部库改用轻量索引：只记路径/时间/大小，不读正文 */
 const SCAN_LIGHT_LIMIT = 50000;
+// 超过这个条目数就不缓存 Cmd+O 候选：40 万时缓存本身约 110 MB，不值得
+const SWITCHER_CACHE_LIMIT = 300000;
 
 /** 让出主线程：大目录扫描时分片执行，避免整段冻结 UI */
 function yieldToUI() {
@@ -180,6 +182,28 @@ const EN = {
   '调试日志': 'Debug logging',
   '在开发者控制台打印路径探测、保存位置等信息': 'Print path resolution and save locations to the developer console',
   '故障排查': 'Troubleshooting',
+  '容量与功能分层': 'Capacity & feature tiers',
+  '按条目数自动切换策略，无需手动配置；附件同样占条目。': 'Strategies switch automatically by entry count; attachments count too.',
+  '规模': 'Scale',
+  '索引': 'Index',
+  'Cmd+O 缓存': 'Quick switcher cache',
+  '说明': 'Notes',
+  '轻量索引': 'Light index',
+  '开启': 'On',
+  '自动关闭': 'Auto off',
+  '关闭': 'Off',
+  '全功能，推荐上限': 'Full features; recommended ceiling',
+  '全功能，内存约 0.5–0.7 GB': 'Full features; ~0.5–0.7 GB RAM',
+  '省约 110 MB，打开时重建候选': 'Saves ~110 MB; rebuilds candidates on open',
+  '不建议，内存会超过 1 GB': 'Not advised; RAM above 1 GB',
+  '超过 5 万条自动启用轻量索引：不建链接表、不统计附件数，别名只读每篇前 4 KB':
+    'Above 50k entries: light index (no link table, no attachment counts, aliases from first 4 KB)',
+  '超过 30 万条不再缓存 Cmd+O 候选：省内存，打开时重建（约 0.15 秒）':
+    'Above 300k entries: Quick switcher candidates are not cached (~0.15 s rebuild on open)',
+  '别名只并入文件名/路径的匹配串，不单独成行：同义词仍可搜，不额外占内存':
+    'Aliases are merged into the name/path match string instead of separate rows',
+  '索引按 256 片存储：改名、删除只重写变化的分片（1–2 毫秒）':
+    'Index is stored in 256 shards; rename/delete rewrites only changed shards (1–2 ms)',
   '插图或右键菜单没生效时，运行命令「诊断：复制当前库外文件信息」，把剪贴板内容发来即可适配。': 'If attachments or context menus do not work, run "Diagnose current external file" and share the copied diagnostics.',
   '语言': 'Language',
   '界面语言；切换后建议重载插件（Cmd+R）以更新命令名': 'Interface language. Reload the plugin (Cmd+R) after switching to update command names.',
@@ -1404,6 +1428,35 @@ async function cutSourceFiles(paths, useTrash) {
 
 // ---------------------------------------------------------------------------
 
+// ---- 分片索引：256 片，只重写变化的分片 ------------------------------------
+const INDEX_SHARDS = 256;
+const INDEX_SHARD_DIR = 'index';
+
+/** 稳定分片：同一 rel 永远落到同一片（改名只动 2 片） */
+function shardIndexOf(rel) {
+  const s = String(rel || '');
+  let h = 5381;
+  for (let i = 0; i < s.length; i += 1) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0) % INDEX_SHARDS;
+}
+function shardFileName(i) {
+  return 's' + String(i).padStart(3, '0') + '.json';
+}
+/** 分片内容指纹：条数 + rel/mtime/size/别名数/链接数，用于判断哪些片需要重写 */
+function shardSignature(bucket) {
+  let h = 5381;
+  for (let k = 0; k < bucket.length; k += 1) {
+    const f = bucket[k];
+    const rel = String(f.rel || '');
+    for (let i = 0; i < rel.length; i += 1) h = ((h << 5) + h + rel.charCodeAt(i)) | 0;
+    h = ((h << 5) + h + (Number(f.mtime) | 0)) | 0;
+    h = ((h << 5) + h + (Number(f.size) | 0)) | 0;
+    h = ((h << 5) + h + (Array.isArray(f.aliases) ? f.aliases.length : 0)) | 0;
+    h = ((h << 5) + h + (Array.isArray(f.links) ? f.links.length : 0)) | 0;
+  }
+  return bucket.length.toString(36) + ':' + (h >>> 0).toString(36);
+}
+
 class ExternalFileImagePlugin extends obsidian.Plugin {
   async onload() {
     const raw = await this.loadData();
@@ -1595,6 +1648,21 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     this.patchFileManagerForExternal();
     this.patchSwitcherCommand();
     this.register(() => this.restoreSwitcherCommand());
+
+    // Cmd+O 条目缓存：库内文件增删改名或元数据变化时让缓存失效
+    this._vaultRev = 0;
+    const bumpVaultRev = () => { this._vaultRev = (this._vaultRev || 0) + 1; };
+    for (const ev of ['create', 'delete', 'rename']) {
+      try { this.registerEvent(this.app.vault.on(ev, bumpVaultRev)); } catch (e) { /* noop */ }
+    }
+    // 只有库内笔记的元数据变化才影响候选（库外笔记的别名来自索引，索引变更会直接清缓存）
+    try {
+      this.registerEvent(this.app.metadataCache.on('changed', (file) => {
+        try {
+          if (file && file.path && !String(file.path).startsWith('file:')) bumpVaultRev();
+        } catch (e) { /* noop */ }
+      }));
+    } catch (e) { /* noop */ }
     this.setupExternalLinkRendering();
     this.setupExternalTabBadge();
     // 预热外部文件名缓存，让裸 [[文件名]] 的 hover 预览能解析
@@ -2131,40 +2199,226 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     return path.join(root, '.obsidian', 'plugins', 'external-vault', name);
   }
 
+  indexStorageDir() {
+    const legacy = this.externalIndexPath();
+    if (!legacy) return null;
+    return path.join(path.dirname(legacy), INDEX_SHARD_DIR);
+  }
+
+  /** 分片桶：只在内存里维护引用，增量保存时可直接取某一片的内容 */
+  shardBucketAdd(entry) {
+    if (!entry) return;
+    const i = shardIndexOf(entry.rel);
+    if (this._shardBuckets) this._shardBuckets[i].push(entry);
+    if (this._dirtyShards) this._dirtyShards.add(i);
+  }
+
+  shardBucketRemove(entry) {
+    if (!entry) return;
+    const i = shardIndexOf(entry.rel);
+    if (this._shardBuckets) {
+      const b = this._shardBuckets[i];
+      const at = b.indexOf(entry);
+      if (at !== -1) b.splice(at, 1);
+    }
+    if (this._dirtyShards) this._dirtyShards.add(i);
+  }
+
+  /** 条目内容变了（mtime/size/别名/链接），只标记所在分片 */
+  markShardDirtyForEntry(entry) {
+    if (entry && this._dirtyShards) this._dirtyShards.add(shardIndexOf(entry.rel));
+  }
+
+  /** 改名：条目从旧分片挪到新分片（rel 已在调用前改好） */
+  shardBucketRename(entry, oldRel) {
+    if (!entry) return;
+    const from = shardIndexOf(oldRel);
+    const to = shardIndexOf(entry.rel);
+    if (this._shardBuckets) {
+      if (from !== to) {
+        const b = this._shardBuckets[from];
+        const at = b.indexOf(entry);
+        if (at !== -1) b.splice(at, 1);
+        this._shardBuckets[to].push(entry);
+      }
+    }
+    if (this._dirtyShards) {
+      this._dirtyShards.add(from);
+      this._dirtyShards.add(to);
+    }
+  }
+
+  indexShardDir() {
+    const legacy = this.externalIndexPath();
+    if (!legacy) return null;
+    return path.join(path.dirname(legacy), INDEX_SHARD_DIR, 'shards');
+  }
+
   async loadExternalIndex() {
-    const p = this.externalIndexPath();
-    if (!p) return null;
+    const legacy = this.externalIndexPath();
+    if (!legacy) return null;
+    const dir = this.indexShardDir();
+    const manifestPath = dir ? path.join(dir, '..', 'manifest.json') : '';
+    // 1) 分片索引（v3：manifest 记录每个分片的文件名）
+    if (manifestPath) {
+      let st = null;
+      try { st = fs.statSync(manifestPath); } catch (e) { st = null; }
+      if (st) {
+        const cache = this._indexCache;
+        if (cache && cache.path === manifestPath && cache.mtime === st.mtimeMs && cache.size === st.size) {
+          return cache.data;
+        }
+        try {
+          const manifest = JSON.parse(await fs.promises.readFile(manifestPath, 'utf8'));
+          if (manifest && manifest.version === 3 && Array.isArray(manifest.shards)) {
+            const names = manifest.shards.map((x) => String((x && x.name) || ''));
+            const texts = await Promise.all(names.map(async (name, i) => {
+              if (!name) return '[]';
+              try { return await fs.promises.readFile(path.join(dir, name), 'utf8'); }
+              catch (e) {
+                const cnt = manifest.shards[i] && manifest.shards[i].count;
+                if (cnt === 0) return '[]';
+                throw e;
+              }
+            }));
+            const files = [];
+            for (const txt of texts) {
+              const arr = JSON.parse(txt);
+              if (Array.isArray(arr)) files.push(...arr);
+            }
+            if (typeof manifest.count === 'number' && files.length !== manifest.count) {
+              throw new Error('分片条目数不一致：' + files.length + '/' + manifest.count);
+            }
+            const data = { version: 3, root: manifest.root, built: manifest.built, files };
+            this._indexCache = { path: manifestPath, mtime: st.mtimeMs, size: st.size, data };
+            this._shardState = {
+              sigs: manifest.shards.map((x) => String((x && x.sig) || '')),
+              names,
+            };
+            this._indexByAbs = null;
+            this._switcherItemsCache = null;
+            return data;
+          }
+        } catch (e) {
+          this.dbg('分片索引读取失败，尝试旧版单文件索引', e.message);
+        }
+      }
+    }
+    // 2) 旧版单文件索引（迁移前 / 分片损坏时兜底）
     let st = null;
-    try { st = fs.statSync(p); } catch (e) { return null; }
-    // 20 万条索引约 50 MB JSON：只在文件真的变了才重新 parse
+    try { st = fs.statSync(legacy); } catch (e) { return null; }
     const cache = this._indexCache;
-    if (cache && cache.path === p && cache.mtime === st.mtimeMs && cache.size === st.size) {
+    if (cache && cache.path === legacy && cache.mtime === st.mtimeMs && cache.size === st.size) {
       return cache.data;
     }
     try {
-      const raw = await fs.promises.readFile(p, 'utf8');
+      const raw = await fs.promises.readFile(legacy, 'utf8');
       const data = JSON.parse(raw);
       const ok = data && Array.isArray(data.files) ? data : null;
-      this._indexCache = { path: p, mtime: st.mtimeMs, size: st.size, data: ok };
+      this._indexCache = { path: legacy, mtime: st.mtimeMs, size: st.size, data: ok };
+      this._shardState = null;
       this._indexByAbs = null;
+      this._switcherItemsCache = null;
       return ok;
     } catch (e) { return null; }
   }
 
   async saveExternalIndex(files, root) {
-    const p = this.externalIndexPath();
-    if (!p) return;
-    const payload = { version: 1, root, built: Date.now(), files };
+    // 串行化：防抖触发的多次保存可能并发，避免 manifest 互相覆盖
+    const run = () => this.saveExternalIndexNow(files, root);
+    this._indexSaveChain = (this._indexSaveChain || Promise.resolve()).then(run, run);
+    return this._indexSaveChain;
+  }
+
+  async saveExternalIndexNow(files, root) {
+    const legacy = this.externalIndexPath();
+    if (!legacy) return;
+    const dir = this.indexShardDir();
+    if (!dir) return;
+    const prevData = this._indexCache && this._indexCache.data;
+    const sameArray = !!(prevData && prevData.files === files);
+    const payload = { version: 3, root, built: Date.now(), files };
     this._indexCache = null;
     this._indexByAbs = null;
     try {
-      await fs.promises.mkdir(path.dirname(p), { recursive: true });
-      await fs.promises.writeFile(p, JSON.stringify(payload), 'utf8');
+      await fs.promises.mkdir(dir, { recursive: true });
+      const prev = this._shardState;
+      const stamp = String(Date.now());
+      // 1) 优先走增量：桶已维护、且调用方传的就是同一个 files 数组
+      let buckets = null;
+      let incremental = !!(sameArray && prev && this._shardBuckets && this._dirtyShards && this._dirtyShards.size > 0);
+      if (incremental) {
+        buckets = this._shardBuckets;
+        const total = buckets.reduce((a, b) => a + b.length, 0);
+        // 兜底校验：桶里的条目数必须和索引一致，否则退回全量分组
+        if (total !== files.length) { this.dbg('分片桶与索引不一致，退回全量分组', { total, count: files.length }); incremental = false; }
+      }
+      const sigs = new Array(INDEX_SHARDS).fill(null);
+      if (incremental) {
+        for (const i of this._dirtyShards) sigs[i] = shardSignature(buckets[i]);
+      } else {
+        buckets = Array.from({ length: INDEX_SHARDS }, () => []);
+        for (const f of files) buckets[shardIndexOf(String((f && f.rel) || ''))].push(f);
+        for (let i = 0; i < INDEX_SHARDS; i += 1) sigs[i] = shardSignature(buckets[i]);
+      }
+      // 2) 只写变了的片；未变的沿用上一代文件名
+      const shards = new Array(INDEX_SHARDS);
+      let written = 0;
+      let reused = 0;
+      for (let i = 0; i < INDEX_SHARDS; i += 1) {
+        const sig = sigs[i];
+        if (sig == null && incremental && prev) {
+          shards[i] = { name: prev.names[i], sig: prev.sigs[i], count: buckets[i].length };
+          reused += 1;
+          continue;
+        }
+        if (prev && prev.sigs && prev.sigs[i] === sig && prev.names && prev.names[i]) {
+          shards[i] = { name: prev.names[i], sig, count: buckets[i].length };
+          reused += 1;
+          continue;
+        }
+        const name = shardFileName(i).replace(/\.json$/, '') + '.' + stamp + '-' + i + '.json';
+        await fs.promises.writeFile(path.join(dir, name), JSON.stringify(buckets[i]), 'utf8');
+        shards[i] = { name, sig, count: buckets[i].length };
+        written += 1;
+      }
+      // 3) manifest 最后原子替换；崩溃时旧 manifest 仍指向旧分片
+      const manifest = {
+        version: 3,
+        root,
+        built: payload.built,
+        count: files.length,
+        shards,
+      };
+      const manifestPath = path.join(dir, '..', 'manifest.json');
+      const tmp = manifestPath + '.tmp';
+      await fs.promises.writeFile(tmp, JSON.stringify(manifest), 'utf8');
+      await fs.promises.rename(tmp, manifestPath);
+      // 4) 清理不再引用的旧分片 + 迁移完成删除旧单文件
+      const keep = new Set(shards.map((x) => x.name));
+      fs.promises.readdir(dir).then((names) => Promise.all(names
+        .filter((n) => !keep.has(n))
+        .map((n) => fs.promises.rm(path.join(dir, n), { force: true }).catch(() => {}))))
+        .catch(() => {});
+      try { if (fs.existsSync(legacy)) await fs.promises.rm(legacy, { force: true }); } catch (e) { /* noop */ }
       try {
-        const st = fs.statSync(p);
-        this._indexCache = { path: p, mtime: st.mtimeMs, size: st.size, data: payload };
+        const st = fs.statSync(manifestPath);
+        this._indexCache = { path: manifestPath, mtime: st.mtimeMs, size: st.size, data: payload };
       } catch (e) { /* noop */ }
-    } catch (e) { /* noop */ }
+      this._shardState = { sigs: shards.map((x) => x.sig), names: shards.map((x) => x.name) };
+      this._shardBuckets = buckets;
+      this._dirtyShards = new Set();
+      this.dbg('索引已分片写入', { shards: INDEX_SHARDS, written, reused, incremental, count: files.length });
+    } catch (e) {
+      // 分片写失败：退回旧的单文件写法，保证数据不丢
+      this.dbg('分片写索引失败，退回单文件', e.message);
+      try {
+        await fs.promises.writeFile(legacy, JSON.stringify(payload), 'utf8');
+        const st = fs.statSync(legacy);
+        this._indexCache = { path: legacy, mtime: st.mtimeMs, size: st.size, data: payload };
+        this._shardState = null;
+      } catch (e2) { this.dbg('索引落盘失败', e2.message); }
+    }
   }
 
   /** 移动/删除后立刻从内存索引里去掉已消失的源文件，落盘防抖（20 万条重写一次很贵） */
@@ -2173,7 +2427,13 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     if (!idx || !Array.isArray(idx.files)) return;
     const gone = new Set((records || []).map((r) => path.resolve(r.src)));
     if (!gone.size) return;
-    idx.files = idx.files.filter((f) => !gone.has(path.resolve(f.abs)));
+    const removedEntries = [];
+    idx.files = idx.files.filter((f) => {
+      const hit = gone.has(path.resolve(f.abs));
+      if (hit) removedEntries.push(f);
+      return !hit;
+    });
+    for (const f of removedEntries) this.shardBucketRemove(f);
     // 移出的笔记要补进索引，否则面板刷新后看不到它
     const mdDir = this.externalMdDir();
     for (const r of records || []) {
@@ -2198,7 +2458,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
           }
         } catch (e) { /* noop */ }
       }
-      idx.files.push({
+      const addedEntry = {
         abs: dest,
         rel: path.relative(mdDir, dest).split(path.sep).join('/'),
         mtime: st.mtimeMs,
@@ -2208,11 +2468,14 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         aliases,
         links,
         kind: isMd ? 'md' : 'file',
-      });
+      };
+      idx.files.push(addedEntry);
+      this.shardBucketAdd(addedEntry);
     }
     this._sortedCache = null;
     this._indexByAbs = null;
     this._linkSuggestCache = null;
+    this._switcherItemsCache = null;
     if (this._indexSaveTimer) { try { clearTimeout(this._indexSaveTimer); } catch (e) { /* noop */ } }
     this._indexSaveTimer = window.setTimeout(() => {
       this._indexSaveTimer = null;
@@ -2284,6 +2547,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
           // 同步从索引数组里删掉，否则删除的笔记会一直留到下次全量扫描
           const at = idx.files.indexOf(cur);
           if (at !== -1) idx.files.splice(at, 1);
+          this.shardBucketRemove(cur);
           if (this._externalNameCache) {
             const base = path.basename(abs, path.extname(abs));
             if (this._externalNameCache.get(base) === abs) this._externalNameCache.delete(base);
@@ -2319,6 +2583,8 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       entry.mtime = st.mtimeMs;
       entry.size = st.size;
       entry.ctime = st.birthtimeMs || entry.ctime || 0;
+      // 已有条目内容变了：标记它所在分片需要重写
+      if (cur) this.markShardDirtyForEntry(entry);
       if (isMd && light) {
         try {
           const head = await readFileHead(abs, 4096);
@@ -2343,7 +2609,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         this.unindexRefLinks(abs, oldLinks);
         this.indexRefLinks(abs, entry.links);
       }
-      if (!cur) { idx.files.push(entry); byAbs.set(abs, entry); }
+      if (!cur) { idx.files.push(entry); byAbs.set(abs, entry); this.shardBucketAdd(entry); }
       touched = true;
       this._indexAbsSet = null;
     }
@@ -2351,6 +2617,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     this._sortedCache = null;
     // 条目有增删时 [[ 补全的缓存必须失效（数组是原地修改，身份不变）
     this._linkSuggestCache = null;
+    this._switcherItemsCache = null;
     if (this._externalNameCache) {
       for (const raw of rels) {
         const abs = path.resolve(mdDir, String(raw || '').replace(/\\/g, '/'));
@@ -2509,6 +2776,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   /** 用文件列表填充文件名 / 别名缓存 */
   hydrateExternalCaches(files) {
     this._linkSuggestCache = null;
+    this._switcherItemsCache = null;
     if (!this._externalNameCache) this._externalNameCache = new Map();
     if (!this._refIndex) this._refIndex = new Map();
     for (const f of files) {
@@ -3107,14 +3375,17 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     if (idx && Array.isArray(idx.files)) {
       for (const f of idx.files) {
         if (path.resolve(f.abs) !== path.resolve(abs)) continue;
+        const oldRel = f.rel;
         f.abs = dest;
         f.rel = path.relative(this.externalMdDir(), dest).split(path.sep).join('/');
+        this.shardBucketRename(f, oldRel);
         break;
       }
       this._sortedCache = null;
       this._indexByAbs = null;
       this._indexAbsSet = null;
       this._linkSuggestCache = null;
+      this._switcherItemsCache = null;
       if (this._indexSaveTimer) { try { clearTimeout(this._indexSaveTimer); } catch (e) { /* noop */ } }
       this._indexSaveTimer = window.setTimeout(() => {
         this._indexSaveTimer = null;
@@ -3165,6 +3436,18 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   }
 
   /** 判断绝对路径是否在外部库的 MD / 附件目录内 */
+  /** 容量与功能分层：设置页末尾展示，也供测试校验 */
+  capacityTierRows() {
+    const L = (zh, en) => tr(zh, en);
+    return [
+      [L('规模', 'Scale'), L('索引', 'Index'), L('Cmd+O 缓存', 'Quick switcher cache'), L('说明', 'Notes')],
+      ['≤ 20 万', L('轻量索引', 'Light index'), L('开启', 'On'), L('全功能，推荐上限', 'Full features; recommended ceiling')],
+      ['20 – 30 万', L('轻量索引', 'Light index'), L('开启', 'On'), L('全功能，内存约 0.5–0.7 GB', 'Full features; ~0.5–0.7 GB RAM')],
+      ['30 – 40 万', L('轻量索引', 'Light index'), L('自动关闭', 'Auto off'), L('省约 110 MB，打开时重建候选', 'Saves ~110 MB; rebuilds candidates on open')],
+      ['> 40 万', L('轻量索引', 'Light index'), L('关闭', 'Off'), L('不建议，内存会超过 1 GB', 'Not advised; RAM above 1 GB')],
+    ];
+  }
+
   isInsideExternalVault(abs) {
     if (!abs) return false;
     const vRoot = vaultRoot(this.app);
@@ -3773,24 +4056,13 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     } catch (e) { return []; }
   }
 
-  /** 快速切换的候选：库内 + 库外，各自带上别名行（与原生一致） */
+  /** 快速切换的候选：库内 + 库外；别名并入匹配串，不单独成行（省内存） */
   switcherItems() {
+    const sig = this.switcherItemsSignature();
+    if (this._switcherItemsCache && this._switcherItemsCache.sig === sig) {
+      return this._switcherItemsCache.items;
+    }
     const out = [];
-    const pushAliasRows = (base, aliases) => {
-      for (const a of aliases) {
-        if (!a || a === base.name) continue;
-        out.push({
-          kind: base.kind,
-          file: base.file,
-          abs: base.abs,
-          name: a,
-          path: base.path,
-          isAlias: true,
-          lower: (a + ' ' + base.path).toLowerCase(),
-          mtime: base.mtime,
-        });
-      }
-    };
     try {
       const files = this.app.vault.getMarkdownFiles();
       for (const f of files) {
@@ -3805,7 +4077,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
           mtime,
         };
         out.push(base);
-        pushAliasRows(base, aliases);
       }
     } catch (e) { /* noop */ }
     const idx = this._indexCache && this._indexCache.data;
@@ -3824,10 +4095,20 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
           mtime: f.mtime || 0,
         };
         out.push(base);
-        pushAliasRows(base, aliases);
       }
     }
+    // 条目太多时不缓存，避免 40 万时白占 ~110 MB
+    this._switcherItemsCache = out.length <= SWITCHER_CACHE_LIMIT ? { sig, items: out } : null;
     return out;
+  }
+
+  /** 缓存键：库内笔记数量 + 库内变更计数 + 外部索引条数 */
+  switcherItemsSignature() {
+    let vaultCount = 0;
+    try { vaultCount = this.app.vault.getMarkdownFiles().length; } catch (e) { /* noop */ }
+    const idx = this._indexCache && this._indexCache.data;
+    const extCount = idx && Array.isArray(idx.files) ? idx.files.length : 0;
+    return vaultCount + ':' + (this._vaultRev || 0) + ':' + extCount;
   }
 
   /** 空查询 → 最近修改；有查询 → 子串匹配，按命中位置与时间排序 */
@@ -6484,6 +6765,30 @@ class ExternalFileImageSettingTab extends obsidian.PluginSettingTab {
       cls: 'setting-item-description',
       text: tr('插图或右键菜单没生效时，运行命令「诊断：复制当前库外文件信息」，把剪贴板内容发来即可适配。'),
     });
+
+    new obsidian.Setting(el).setName(tr('容量与功能分层')).setHeading();
+    el.createEl('p', {
+      cls: 'setting-item-description',
+      text: tr('按条目数自动切换策略，无需手动配置；附件同样占条目。'),
+    });
+    const rows = this.plugin.capacityTierRows();
+    const table = el.createEl('table', { cls: 'ev-tier-table' });
+    const thead = table.createEl('thead');
+    const hr = thead.createEl('tr');
+    for (const cell of rows[0]) hr.createEl('th', { text: cell });
+    const tbody = table.createEl('tbody');
+    for (const row of rows.slice(1)) {
+      const trEl = tbody.createEl('tr');
+      for (const cell of row) trEl.createEl('td', { text: cell });
+    }
+    const notes = [
+      tr('超过 5 万条自动启用轻量索引：不建链接表、不统计附件数，别名只读每篇前 4 KB'),
+      tr('超过 30 万条不再缓存 Cmd+O 候选：省内存，打开时重建（约 0.15 秒）'),
+      tr('别名只并入文件名/路径的匹配串，不单独成行：同义词仍可搜，不额外占内存'),
+      tr('索引按 256 片存储：改名、删除只重写变化的分片（1–2 毫秒）'),
+    ];
+    const ul = el.createEl('ul', { cls: 'ev-tier-notes' });
+    for (const line of notes) ul.createEl('li', { text: line });
   }
 
   /** 选中的绝对路径 → 相对 vault 根目录（允许 ../ 到库外、与库同级） */
@@ -6582,10 +6887,6 @@ class CombinedSwitcherModal extends obsidian.FuzzySuggestModal {
       if (item.kind === 'external') {
         el.addClass('is-external');
         title.createSpan({ cls: 'ev-switcher-tag', text: '外库' });
-      }
-      if (item.isAlias) {
-        el.addClass('is-alias');
-        title.createSpan({ cls: 'ev-switcher-tag', text: '别名' });
       }
     } catch (e) { /* noop */ }
   }

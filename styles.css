@@ -471,3 +471,31 @@ body .ev-panel .nav-file-title.is-active::after {
 .ev-switcher-item.is-create .ev-switcher-title {
   color: var(--text-accent);
 }
+
+/* 设置页：容量分层表 */
+.ev-tier-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 4px 0 10px;
+  font-size: var(--font-ui-smaller);
+}
+.ev-tier-table th,
+.ev-tier-table td {
+  border: 1px solid var(--background-modifier-border);
+  padding: 4px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+.ev-tier-table th {
+  background: var(--background-modifier-hover);
+  font-weight: var(--font-medium);
+}
+.ev-tier-notes {
+  margin: 0 0 12px 18px;
+  padding: 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+}
+.ev-tier-notes li {
+  margin: 2px 0;
+}
