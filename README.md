@@ -139,7 +139,7 @@ An Obsidian plugin for editing Markdown notes **outside your vault**: paste or d
 ## 大库行为
 
 - 外部库超过 5 万篇自动切换**轻量索引**：记录路径 / 修改时间 / 大小，另外只读每篇前 4 KB 取 frontmatter 别名，**不读正文**。此时附件数显示为 `—`、库外笔记之间的链接不参与反向改写；**别名搜索、`[[` 补全、打开、移入 / 移出、拖拽都正常**。
-- 轻量索引的别名只在首次建索引时读一遍（20 万约 10 秒、40 万约 30 秒，分批并发读取），之后新增/修改只读那一篇，不会全库重扫。
+- 轻量索引扫描时**不读正文也不读别名**，只做 stat；扫描完成后台逐篇补别名（有 frontmatter 才读 4 KB），期间同义词搜索可能暂时缺别名。
 - 索引缓存按库分开存：默认库 `.obsidian/plugins/external-vault/index.json`，其他库 `index-<id>.json`（约 200 B/条）。
 - 删除、清理孤儿附件前会先校准：本次会话第一次或索引过期时做全量 stat（20 万 3–7 s、40 万 14–16 s），之后只做 readdir 差量（0.4–1.1 s），新增的才 stat。
 - 库内引用改写走 Obsidian 的 `metadataCache` 反向索引：移动 / 重命名只读真正引用它的那几篇笔记。

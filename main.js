@@ -196,8 +196,8 @@ const EN = {
   '全功能，内存约 0.5–0.7 GB': 'Full features; ~0.5–0.7 GB RAM',
   '省约 110 MB，打开时重建候选': 'Saves ~110 MB; rebuilds candidates on open',
   '不建议，内存会超过 1 GB': 'Not advised; RAM above 1 GB',
-  '超过 5 万条自动启用轻量索引：不建链接表、不统计附件数，别名只读每篇前 4 KB':
-    'Above 50k entries: light index (no link table, no attachment counts, aliases from first 4 KB)',
+  '超过 5 万条自动启用轻量索引：不建链接表、不统计附件数，别名在扫描完成后后台补齐':
+    'Above 50k entries: light index (no link table, no attachment counts); aliases are backfilled in the background',
   '超过 30 万条不再缓存 Cmd+O 候选：省内存，打开时重建（约 0.15 秒）':
     'Above 300k entries: Quick switcher candidates are not cached (~0.15 s rebuild on open)',
   '别名只并入文件名/路径的匹配串，不单独成行：同义词仍可搜，不额外占内存':
@@ -297,6 +297,7 @@ const EN = {
   '库外文件：复制附件目录路径': 'External files: Copy attachments folder path',
   '库外文件：修复当前笔记的图片链接': 'External files: Fix image links in current note',
   '库外文件：诊断当前库外文件': 'External files: Diagnose current external note',
+  '库外文件：内存占用报告': 'External files: Memory report',
   // 菜单
   '移出 Vault（含附件）': 'Move out of vault (with attachments)',
   '移入 Vault（含附件）': 'Move into vault (with attachments)',
@@ -1433,6 +1434,21 @@ const INDEX_SHARDS = 256;
 const INDEX_SHARD_DIR = 'index';
 
 /** 稳定分片：同一 rel 永远落到同一片（改名只动 2 片） */
+/** 只读前 3 字节判断是否有 YAML frontmatter：没有就不必读 4 KB 取别名 */
+function hasFrontmatterHead(abs) {
+  let fd = null;
+  try {
+    fd = fs.openSync(abs, 'r');
+    const buf = Buffer.alloc(3);
+    const n = fs.readSync(fd, buf, 0, 3, 0);
+    return n === 3 && buf[0] === 0x2d && buf[1] === 0x2d && buf[2] === 0x2d;
+  } catch (e) {
+    return false;
+  } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch (e) { /* noop */ } }
+  }
+}
+
 function shardIndexOf(rel) {
   const s = String(rel || '');
   let h = 5381;
@@ -1619,6 +1635,17 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       id: 'diagnose-external-file',
       name: tr('库外文件：诊断当前库外文件'),
       callback: () => { this.diagnose().catch((err) => this.reportError(err)); },
+    });
+    this.addCommand({
+      id: 'memory-report',
+      name: tr('库外文件：内存占用报告'),
+      callback: () => {
+        try {
+          const text = this.memoryReportText();
+          console.log(LOG, text);
+          new obsidian.Notice(text, 15000);
+        } catch (err) { this.reportError(err); }
+      },
     });
 
     // 增量维护「谁引用了谁」：改动一篇只重算这一篇，不再整库重建
@@ -2154,6 +2181,12 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         this.hydrateExternalCaches(idx.files);
         this._hydratedFor = idx.files;
       }
+      // 轻量索引可能还有没补别名的条目：后台补一次
+      if (this._aliasBackfillFor !== idx.files &&
+        idx.files.some((f) => f && f.kind === 'md' && f.aliasScanned !== true)) {
+        this._aliasBackfillFor = idx.files;
+        this.backfillAliases().catch((e) => this.dbg('别名补齐失败', e.message));
+      }
       // 全量扫描只由 fs.watch 兜底或首次建库触发，平时走增量
       if (this._indexStale) { this._indexStale = false; this.scheduleIndexRefresh(); }
       if (!this._sortedCache || this._sortedCache.src !== idx.files ||
@@ -2495,7 +2528,26 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         else this.markIndexStale();
       });
       this.dbg('已监听外库目录', dir);
-    } catch (e) { this.dbg('启动外库监听失败', e.message); }
+      if (this._extPollTimer) {
+        try { clearInterval(this._extPollTimer); } catch (e2) { /* noop */ }
+        this._extPollTimer = null;
+      }
+    } catch (e) {
+      // Linux 的 fs.watch 不支持 recursive：退回定时校验，避免外部改动永远看不到
+      this.dbg('启动外库监听失败，改为定时校验', e.message);
+      this.startExternalPolling();
+    }
+  }
+
+  /** 监听不可用时的兜底：每 30 秒标记索引过期，交给防抖刷新 */
+  startExternalPolling() {
+    if (this._extPollTimer) return;
+    this._extPollTimer = window.setInterval(() => this.markIndexStale(), 30000);
+    this.register(() => {
+      try { clearInterval(this._extPollTimer); } catch (e) { /* noop */ }
+      this._extPollTimer = null;
+    });
+    this.dbg('外库目录改为定时校验（30 秒）');
   }
 
   /** 外部目录有文件变化：按文件名做增量更新，不再整库重扫 */
@@ -2862,14 +2914,8 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     // 顺序 await 的话每篇是 3 次 syscall 的往返，20 万篇要 20 多秒；并发 32 大约快一倍。
     const READ_CONCURRENCY = 32;
     if (light) {
-      const need = mdStats.filter((it) => !it.prev || it.changed || !Array.isArray(it.prev.aliases));
-      for (let i = 0; i < need.length; i += READ_CONCURRENCY) {
-        const chunk = need.slice(i, i + READ_CONCURRENCY);
-        await Promise.all(chunk.map(async (it) => {
-          try { it.head = await readFileHead(it.abs, 4096); } catch (e) { it.head = ''; }
-        }));
-        if (i % (READ_CONCURRENCY * 8) === 0) await yieldToUI();
-      }
+      // 轻量模式不在扫描时读 4 KB：别名交给扫描完成后的后台补齐
+      this.dbg('轻量索引：跳过别名读取，稍后后台补齐');
     } else {
       const need = mdStats.filter((it) => it.changed);
       for (let i = 0; i < need.length; i += 8) {
@@ -2918,6 +2964,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         assets,
         aliases,
         links: light ? undefined : links,
+        aliasScanned: light ? !!(prev && prev.aliasScanned === true) : true,
         kind: 'md',
       });
     }
@@ -3436,6 +3483,73 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   }
 
   /** 判断绝对路径是否在外部库的 MD / 附件目录内 */
+  /**
+   * 轻量扫描不再逐篇读 4 KB，别名由后台补齐：
+   * 逐篇读文件头（有 frontmatter 才解析），更新条目并触发分片保存。
+   */
+  async backfillAliases() {
+    if (this._aliasBackfillRunning) return 0;
+    const idx = this._indexCache && this._indexCache.data;
+    if (!idx || !Array.isArray(idx.files)) return 0;
+    const list = idx.files.filter((f) => f && f.kind === 'md' && f.aliasScanned !== true);
+    if (!list.length) return 0;
+    this._aliasBackfillRunning = true;
+    const hadNameCache = !!this._externalNameCache;
+    let changed = 0;
+    try {
+      const CONC = 32;
+      for (let i = 0; i < list.length; i += CONC) {
+        const chunk = list.slice(i, i + CONC);
+        await Promise.all(chunk.map(async (f) => {
+          try {
+            f.aliases = hasFrontmatterHead(f.abs)
+              ? parseFrontmatterAliases(await readFileHead(f.abs, 4096))
+              : [];
+            f.aliasScanned = true;
+            changed += 1;
+            this.markShardDirtyForEntry(f);
+          } catch (e) { /* 读不到就留到下次 */ }
+        }));
+        if (i % (CONC * 8) === 0) await yieldToUI();
+      }
+    } finally {
+      this._aliasBackfillRunning = false;
+    }
+    if (changed) {
+      // 别名变了：已建好的名称缓存跟着重建，否则 [[ 解析拿不到新别名
+      this._externalNameCache = null;
+      if (hadNameCache) { try { this.hydrateExternalCaches(idx.files); } catch (e) { /* noop */ } }
+      this._switcherItemsCache = null;
+      this._linkSuggestCache = null;
+      if (this._indexSaveTimer) { try { clearTimeout(this._indexSaveTimer); } catch (e) { /* noop */ } }
+      this._indexSaveTimer = window.setTimeout(() => {
+        this._indexSaveTimer = null;
+        this.saveExternalIndex(idx.files, idx.root).catch(() => {});
+      }, 1500);
+    }
+    this.dbg('别名补齐完成', changed);
+    return changed;
+  }
+
+  /** 内存诊断：给设置页/命令输出各缓存占用 */
+  memoryReportText() {
+    const mb = (n) => (Math.round((Number(n) / 1048576) * 10) / 10) + ' MB';
+    const bytes = (v) => { try { return JSON.stringify(v).length; } catch (e) { return 0; } };
+    const idx = this._indexCache && this._indexCache.data;
+    const files = idx && Array.isArray(idx.files) ? idx.files : [];
+    const lines = [];
+    lines.push('索引条目：' + files.length + ' 条 / ' + mb(bytes(files)));
+    lines.push('[[ 候选缓存：' + (this._linkSuggestCache ? mb(bytes(this._linkSuggestCache)) : '未构建'));
+    lines.push('Cmd+O 缓存：' + (this._switcherItemsCache ? mb(bytes(this._switcherItemsCache.items)) : '未启用'));
+    lines.push('名称缓存：' + (this._externalNameCache ? mb(Array.from(this._externalNameCache.keys()).join('').length * 2) : '未构建'));
+    lines.push('分片桶：' + (this._shardBuckets ? mb(this._shardBuckets.reduce((n, b) => n + b.length, 0) * 16) : '未构建'));
+    try {
+      const mu = process.memoryUsage();
+      lines.push('进程堆：' + mb(mu.heapUsed) + '（RSS ' + mb(mu.rss) + '）');
+    } catch (e) { /* noop */ }
+    return lines.join('\n');
+  }
+
   /** 容量与功能分层：设置页末尾展示，也供测试校验 */
   capacityTierRows() {
     const L = (zh, en) => tr(zh, en);
@@ -6782,7 +6896,7 @@ class ExternalFileImageSettingTab extends obsidian.PluginSettingTab {
       for (const cell of row) trEl.createEl('td', { text: cell });
     }
     const notes = [
-      tr('超过 5 万条自动启用轻量索引：不建链接表、不统计附件数，别名只读每篇前 4 KB'),
+      tr('超过 5 万条自动启用轻量索引：不建链接表、不统计附件数，别名在扫描完成后后台补齐'),
       tr('超过 30 万条不再缓存 Cmd+O 候选：省内存，打开时重建（约 0.15 秒）'),
       tr('别名只并入文件名/路径的匹配串，不单独成行：同义词仍可搜，不额外占内存'),
       tr('索引按 256 片存储：改名、删除只重写变化的分片（1–2 毫秒）'),
