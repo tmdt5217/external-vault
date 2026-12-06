@@ -141,7 +141,9 @@ span.cm-hmd-internal-link.ev-external-link .cm-underline,
 /* 右侧边栏：库外文件面板 */
 .ev-panel { padding: 8px; }
 .ev-panel-head { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
-.ev-panel-head input { flex: 1; min-width: 0; }
+.ev-panel-search { flex: 1; min-width: 0; }
+.ev-panel-search .search-input-container::before { display: none; }
+.ev-panel-search input { width: 100%; padding-inline-start: var(--size-4-2); }
 .ev-panel-head .ev-panel-count {
   flex: none;
   font-size: 11px;

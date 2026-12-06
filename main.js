@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * external-vault  v1.12.21
+ * external-vault  v1.12.22
  *
  * 用途：Obsidian 1.14+ 编辑「仓库外的 Markdown 文件」时：
  *   1) 命令「新建库外 Markdown 文件」→ 在「库外 MD 目录」里创建 .md 并尝试打开
@@ -2334,7 +2334,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       this.register(() => window.clearTimeout(warmup));
     }
 
-    console.log(LOG, 'loaded v1.12.21', 'md=', this.mdRel(), 'assets=', this.assetRel(),
+    console.log(LOG, 'loaded v1.12.22', 'md=', this.mdRel(), 'assets=', this.assetRel(),
       'TExternalFile=', !!(obsidian.TExternalFile));
   }
 
@@ -8630,6 +8630,7 @@ class ExternalVaultView extends obsidian.ItemView {
   onClose() {
     try { if (this._watcher) this._watcher.close(); } catch (e) { /* noop */ }
     try { window.clearTimeout(this._watchTimer); } catch (e) { /* noop */ }
+    window.clearTimeout(this.searchTimer);
     this.contentEl.empty();
     this.listEl = null;
     this.indexRenderId++;
@@ -8665,21 +8666,22 @@ class ExternalVaultView extends obsidian.ItemView {
     el.empty();
     el.addClass('ev-panel');
     const head = el.createDiv({ cls: 'ev-panel-head' });
-    const search = head.createEl('input', {
-      type: 'search', placeholder: tr('搜索'),
-    });
+    const search = new obsidian.SearchComponent(head.createDiv({ cls: 'ev-panel-search' }));
+    search.setPlaceholder(tr('搜索')).setValue(this.query);
     const countEl = head.createEl('span', { cls: 'ev-panel-count', text: '' });
     this.countEl = countEl;
     if (!this.plugin._largeIndex) this.plugin.countVaultMd().then((n) => {
       if (n >= 0 && countEl.isConnected && !this.plugin._largeIndex) countEl.setText(n + tr(' 篇'));
     }).catch(() => {});
-    search.value = this.query;
-    let searchTimer = 0;
-    search.addEventListener('input', () => {
-      this.query = search.value;
-      if (searchTimer) window.clearTimeout(searchTimer);
-      searchTimer = window.setTimeout(() => {
-        searchTimer = 0;
+    search.onChange((value) => {
+      this.query = value;
+      window.clearTimeout(this.searchTimer);
+      if (!value) {
+        if (this.plugin._largeIndex) this.refresh().catch(() => {});
+        else this.renderList();
+        return;
+      }
+      this.searchTimer = window.setTimeout(() => {
         if (this.plugin._largeIndex) { this.refresh().catch(() => {}); return; }
         // 超大库只按文件名/路径/别名过滤，不逐篇读正文
         if (this.files.length > 3000) { this.renderList(); return; }
