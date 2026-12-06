@@ -189,6 +189,46 @@ span.cm-hmd-internal-link.ev-external-link .cm-underline,
   margin-bottom: 4px;
 }
 
+/* Hide the redundant tab strip when External Vault has its own lower left-sidebar group. */
+body:not(.is-mobile) .mod-left-split > .workspace-tabs ~
+  .workspace-tabs:has(> .workspace-tab-container > .workspace-leaf:only-child > [data-type="external-vault-panel"])
+  > .workspace-tab-header-container {
+  display: none;
+}
+
+/* External Vault sidebar toolbar in Baseline's dot mode. */
+@media (hover: hover) and (pointer: fine) {
+  body:not(.is-mobile, .nav-action-center, .nav-action-left, .nav-action-indicator)
+    .mod-sidedock .ev-panel > .ev-panel-toolbar-fallback {
+    justify-content: safe center;
+    min-height: 16px;
+  }
+
+  body:not(.is-mobile, .nav-action-center, .nav-action-left, .nav-action-indicator)
+    .mod-sidedock .ev-panel > .ev-panel-toolbar-fallback:not(:hover, :focus-within) {
+    gap: 4px;
+  }
+
+  body:not(.is-mobile, .nav-action-center, .nav-action-left, .nav-action-indicator)
+    .mod-sidedock .ev-panel > .ev-panel-toolbar-fallback:not(:hover, :focus-within) > .clickable-icon {
+    flex: 0 0 4px;
+    width: 4px;
+    height: 4px;
+    min-width: 4px;
+    min-height: 4px;
+    padding: 0;
+    border-radius: 50%;
+    background-color: var(--background-modifier-hover);
+    box-shadow: none;
+    pointer-events: none;
+  }
+
+  body:not(.is-mobile, .nav-action-center, .nav-action-left, .nav-action-indicator)
+    .mod-sidedock .ev-panel > .ev-panel-toolbar-fallback:not(:hover, :focus-within) > .clickable-icon > svg {
+    display: none;
+  }
+}
+
 .ev-panel-btn { padding: 4px; height: auto; }
 .ev-panel-btn svg { width: 16px; height: 16px; }
 /* 列表复用 Obsidian 文件浏览器的结构类（nav-files-container / tree-item / nav-file-title），

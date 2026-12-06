@@ -11,3 +11,6 @@ backups/
 .DS_Store
 .undo/
 index.json
+
+# 运行时索引（分片）
+index/
