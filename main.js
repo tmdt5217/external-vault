@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * external-vault  v1.12.20
+ * external-vault  v1.12.21
  *
  * 用途：Obsidian 1.14+ 编辑「仓库外的 Markdown 文件」时：
  *   1) 命令「新建库外 Markdown 文件」→ 在「库外 MD 目录」里创建 .md 并尝试打开
@@ -355,6 +355,7 @@ const DEFAULT_SETTINGS = {
   ribbonMaxNotes: 20,                   // 菜单里最多列几篇最近编辑的库外 MD
   linkStyle: 'angle',                   // angle | encode | plain
   switcherCombined: true,               // Cmd+O 快速切换里同时搜索库外笔记
+  largeLibraryIndex: false,              // 桌面端磁盘索引，按需查页
   keepOriginalName: true,               // 拖入文件时保留原名；粘贴截图仍用时间戳命名
   writeTitle: true,                     // 「不用模板」时写入「# 标题」（模板模式不追加）
   // ---- 新建 MD 模板（v1.4.6） ----
@@ -914,23 +915,23 @@ function pickDirectory(onPicked, defaultPath) {
  * 而转移随后会剪切源文件 —— 链接就指向了错的图，原件也已删除。
  * 用 256 KB 分块读，避免把大附件整个读进内存。
  */
-function sameFileContent(a, b) {
-  let fa = null;
-  let fb = null;
+async function sameFileContent(a, b) {
+  let fa;
+  let fb;
   try {
-    const sa = fs.statSync(a);
-    const sb = fs.statSync(b);
+    const [sa, sb] = await Promise.all([fs.promises.stat(a), fs.promises.stat(b)]);
     if (!sa.isFile() || !sb.isFile() || sa.size !== sb.size || sa.size === 0) return false;
-    fa = fs.openSync(a, 'r');
-    fb = fs.openSync(b, 'r');
+    fa = await fs.promises.open(a, 'r');
+    fb = await fs.promises.open(b, 'r');
     const CHUNK = 256 * 1024;
     const ba = Buffer.allocUnsafe(CHUNK);
     const bb = Buffer.allocUnsafe(CHUNK);
     let pos = 0;
     while (pos < sa.size) {
       const want = Math.min(CHUNK, sa.size - pos);
-      const na = fs.readSync(fa, ba, 0, want, pos);
-      const nb = fs.readSync(fb, bb, 0, want, pos);
+      const [{ bytesRead: na }, { bytesRead: nb }] = await Promise.all([
+        fa.read(ba, 0, want, pos), fb.read(bb, 0, want, pos),
+      ]);
       if (na !== want || nb !== want) return false;
       if (!ba.subarray(0, na).equals(bb.subarray(0, nb))) return false;
       pos += want;
@@ -939,13 +940,12 @@ function sameFileContent(a, b) {
   } catch (e) {
     return false;
   } finally {
-    try { if (fa !== null) fs.closeSync(fa); } catch (e) { /* noop */ }
-    try { if (fb !== null) fs.closeSync(fb); } catch (e) { /* noop */ }
+    await Promise.allSettled([fa?.close(), fb?.close()]);
   }
 }
 
 /** 批量分配目标文件名：同时避开磁盘已有文件和本批次内重名 */
-function allocName(dir, name, used, srcAbs) {
+async function allocName(dir, name, used, srcAbs) {
   const ext = path.extname(name);
   const stem = path.basename(name, ext);
   let candidate = name;
@@ -953,9 +953,12 @@ function allocName(dir, name, used, srcAbs) {
   while (true) {
     const full = path.join(dir, candidate);
     const taken = used.has(full.toLowerCase());
-    if (!taken && !fs.existsSync(full)) break;
+    if (!taken && !await fs.promises.lstat(full).then(() => true, (e) => {
+      if (e.code === 'ENOENT') return false;
+      throw e;
+    })) break;
     // 同名且内容完全一致才复用：避免 -1 副本，也避免把不同文件当成同一份
-    if (!taken && srcAbs && sameFileContent(full, srcAbs)) {
+    if (!taken && srcAbs && await sameFileContent(full, srcAbs)) {
       used.add(full.toLowerCase());
       return full;
     }
@@ -1473,6 +1476,636 @@ function shardSignature(bucket) {
   return bucket.length.toString(36) + ':' + (h >>> 0).toString(36);
 }
 
+/** 大库索引与其后台线程共用此模块，发布包只需 main.js。 */
+function createLargeIndexSupport(require) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
+  const { spawn } = require('node:child_process');
+
+  const BATCH = 32;
+  const ROOT = 'n:';
+  const ASSETS = 'a:';
+  const MD = /\.(md|markdown)$/i;
+
+  function normalize(text) {
+    return String(text || '').normalize('NFKC').toLowerCase();
+  }
+
+  function shortTerms(text, singles) {
+    const result = new Set();
+    let previous = '';
+    for (const char of text) {
+      if (/\s/u.test(char)) { previous = ''; continue; }
+      const term = char.codePointAt(0).toString(16);
+      if (singles) result.add('u' + term);
+      if (previous) result.add('b' + previous + 'x' + term);
+      previous = term;
+    }
+    return Array.from(result).join(' ');
+  }
+
+  function titleAliases(text) {
+    const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text)?.[1] || '';
+    const fields = [];
+    let list = false;
+    for (const line of header.split(/\r?\n/)) {
+      const field = /^(?:aliases?|title):\s*(.*)$/i.exec(line);
+      if (field) {
+        list = line.toLowerCase().startsWith('alias') && !field[1];
+        if (field[1]) fields.push(...(field[1].startsWith('[') ? field[1].slice(1, -1).split(',') : [field[1]]));
+      } else if (list && /^\s*-\s+/.test(line)) {
+        fields.push(line.replace(/^\s*-\s+/, ''));
+      } else if (line.trim()) list = false;
+    }
+    return fields.map((field) => field.trim().replace(/^["']|["']$/g, '').trim()).filter(Boolean);
+  }
+
+  function localTarget(raw, wiki = false) {
+    let target = String(raw || '').trim();
+    if (!wiki) {
+      // Markdown 的可选标题不属于路径；尖括号可以包住含空格的路径。
+      const angled = /^<([^>]+)>/.exec(target);
+      target = angled ? angled[1] : target.replace(/\s+["'][^"']*["']\s*$/, '');
+    }
+    if (!target || /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(target)) return null;
+    const hashAt = target.indexOf('#');
+    const rawPath = hashAt >= 0 ? target.slice(0, hashAt) : target;
+    const rawHash = hashAt >= 0 ? target.slice(hashAt) : '';
+    const decode = (part) => {
+      try { return decodeURIComponent(part); } catch { return part; }
+    };
+    return { target: decode(rawPath).replace(/\\/g, '/').trim(), hash: decode(rawHash) };
+  }
+
+  function refKey(file) {
+    const name = path.basename(file);
+    return normalize(path.basename(name, path.extname(name)));
+  }
+
+  function outgoingKeys(text) {
+    const keys = new Set();
+    const wiki = /\[\[([^\]|#]+)/g;
+    const markdown = /\[[^\]\n]*\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g;
+    for (const match of text.matchAll(wiki)) {
+      const p = localTarget(match[1], true);
+      if (p?.target) {
+        keys.add(refKey(p.target));
+        keys.add(normalize(path.basename(p.target)));
+      }
+    }
+    for (const match of text.matchAll(markdown)) {
+      const p = localTarget(match[1]);
+      if (p?.target) keys.add(refKey(p.target));
+    }
+    keys.delete('');
+    return keys;
+  }
+
+  function inside(root, abs) {
+    const rel = path.relative(root, abs);
+    return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  }
+
+  function within(segment, offset, limit, next) {
+    if (limit < 1 || offset < 0 || !Number.isSafeInteger(offset)) throw new Error('Invalid page');
+    if (segment.length <= limit) return { rows: segment, next: null };
+    return { rows: segment.slice(0, limit), next: next ?? offset + limit };
+  }
+
+  class Catalog {
+    constructor({ root, assets, dbFile }) {
+      const { DatabaseSync } = require('node:sqlite');
+      this.root = path.resolve(root);
+      this.assets = assets && !inside(this.root, path.resolve(assets)) ? path.resolve(assets) : '';
+      fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+      this.db = new DatabaseSync(dbFile);
+      this.db.exec(`
+        PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
+        PRAGMA temp_store=MEMORY;
+        CREATE TABLE IF NOT EXISTS entries (
+          id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, parent TEXT NOT NULL,
+          name TEXT NOT NULL, sorted_name TEXT NOT NULL, kind TEXT NOT NULL,
+          mtime REAL NOT NULL, ctime REAL NOT NULL, size INTEGER NOT NULL, seen INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS entry_kind_time ON entries(kind,mtime DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS entry_kind_name ON entries(kind,sorted_name,id);
+        CREATE INDEX IF NOT EXISTS entry_parent_title ON entries(parent,kind,sorted_name,id);
+        CREATE INDEX IF NOT EXISTS entry_parent_mtime ON entries(parent,kind,mtime,id);
+        CREATE INDEX IF NOT EXISTS entry_parent_ctime ON entries(parent,kind,ctime,id);
+        CREATE TABLE IF NOT EXISTS refs (term TEXT NOT NULL, id INTEGER NOT NULL, PRIMARY KEY(term,id)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS refs_by_id ON refs(id);
+        CREATE TABLE IF NOT EXISTS aliases (term TEXT NOT NULL, id INTEGER NOT NULL, PRIMARY KEY(term,id)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS aliases_by_id ON aliases(id);
+        CREATE TABLE IF NOT EXISTS scan_queue (key TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY,value INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(title,body,tokenize='trigram',
+          content='',contentless_delete=1);
+        CREATE VIRTUAL TABLE IF NOT EXISTS short_words USING fts5(title,body,tokenize='ascii',
+          content='',contentless_delete=1);
+      `);
+      this.db.function('ev_reference_key', { deterministic: true }, refKey);
+      const prepare = (sql) => this.db.prepare(sql);
+      this.sql = {
+        state: prepare('SELECT value FROM state WHERE key=?'),
+        setState: prepare('INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'),
+        entry: prepare('SELECT id,kind,mtime,ctime,size,seen FROM entries WHERE key=?'),
+        upsert: prepare(`INSERT INTO entries(key,parent,name,sorted_name,kind,mtime,ctime,size,seen)
+          VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+          mtime=excluded.mtime,ctime=excluded.ctime,size=excluded.size,seen=excluded.seen,
+          kind=excluded.kind,name=excluded.name,sorted_name=excluded.sorted_name RETURNING id`),
+        seen: prepare('UPDATE entries SET seen=? WHERE id=? AND seen<>?'),
+        dropEntry: prepare('DELETE FROM entries WHERE id=?'),
+        dropWords: prepare('DELETE FROM words WHERE rowid=?'),
+        dropShort: prepare('DELETE FROM short_words WHERE rowid=?'),
+        dropRefs: prepare('DELETE FROM refs WHERE id=?'),
+        dropAliases: prepare('DELETE FROM aliases WHERE id=?'),
+        words: prepare('INSERT INTO words(rowid,title,body) VALUES(?,?,?)'),
+        short: prepare('INSERT INTO short_words(rowid,title,body) VALUES(?,?,?)'),
+        ref: prepare('INSERT INTO refs VALUES(?,?)'),
+        alias: prepare('INSERT INTO aliases VALUES(?,?)'),
+        staleChildren: prepare('SELECT id,key,kind FROM entries WHERE parent=? AND seen<>? LIMIT 128'),
+        queue: prepare('INSERT OR IGNORE INTO scan_queue VALUES (?)'),
+        queued: prepare('SELECT key FROM scan_queue ORDER BY key LIMIT 1'),
+        dequeue: prepare('DELETE FROM scan_queue WHERE key=?'),
+        count: prepare("SELECT count(*) AS n FROM entries WHERE kind='md'"),
+        recent: prepare("SELECT key,name,kind,mtime,ctime FROM entries WHERE kind='md' ORDER BY mtime DESC,id DESC LIMIT ? OFFSET ?"),
+        refs: prepare(`SELECT r.id,e.key FROM refs r JOIN entries e ON e.id=r.id
+          WHERE r.term=? AND r.id>? ORDER BY r.id LIMIT ?`),
+      };
+      this.generation = this.state('generation');
+      this.errors = this.state('errors');
+      this.complete = false;
+      this.scanned = 0;
+      this.writing = Promise.resolve();
+      this.noteCount = this.sql.count.get().n;
+    }
+
+    state(key) { return this.sql.state.get(key)?.value || 0; }
+
+    transaction(fn) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = fn();
+        this.db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
+
+    absolute(key) {
+      const base = key.startsWith(ASSETS) ? this.assets : this.root;
+      if (!base) return '';
+      return path.resolve(base, key.slice(2));
+    }
+
+    keyFor(abs) {
+      const full = path.resolve(abs);
+      if (inside(this.root, full)) return ROOT + path.relative(this.root, full).split(path.sep).join('/');
+      if (this.assets && inside(this.assets, full)) return ASSETS + path.relative(this.assets, full).split(path.sep).join('/');
+      return '';
+    }
+
+    parent(key) {
+      const rel = key.slice(2);
+      if (!rel) return ROOT;
+      const dir = path.posix.dirname(rel);
+      return key.slice(0, 2) + (dir === '.' ? '' : dir);
+    }
+
+    describe(row) {
+      return { ...row, rel: row.key.slice(2) || row.name, abs: this.absolute(row.key) };
+    }
+
+    status() {
+      return {
+        complete: this.complete, count: this.noteCount, scanned: this.scanned || 0,
+        building: !!this.scanning, errors: this.errors,
+      };
+    }
+
+    enqueue(work) {
+      const task = this.writing.then(work);
+      this.writing = task.catch(() => {});
+      return task;
+    }
+
+    async prepare(key) {
+      const abs = this.absolute(key);
+      const old = this.sql.entry.get(key);
+      try {
+        const st = await fs.promises.lstat(abs);
+        if (!st.isDirectory() && !st.isFile()) return { key, old, removed: true };
+        const kind = st.isDirectory() ? 'dir' : (MD.test(key) ? 'md' : 'file');
+        const changed = !old || old.kind !== kind || (kind !== 'dir' &&
+          (old.mtime !== st.mtimeMs || old.ctime !== st.ctimeMs || old.size !== st.size));
+        const result = { key, old, st, kind, changed };
+        if (changed && kind === 'md') {
+          const body = await fs.promises.readFile(abs, 'utf8');
+          const after = await fs.promises.lstat(abs);
+          if (st.mtimeMs !== after.mtimeMs || st.ctimeMs !== after.ctimeMs || st.size !== after.size) {
+            return { key, old, unreadable: true };
+          }
+          const name = path.basename(key.slice(2), path.extname(key));
+          const aliases = titleAliases(body);
+          const title = normalize([name, key.slice(2), ...aliases].join('\n'));
+          const normalizedBody = normalize(body);
+          result.text = { title, body: normalizedBody, shortTitle: shortTerms(title, true),
+            shortBody: shortTerms(normalizedBody, false), refs: outgoingKeys(body), aliases };
+        }
+        return result;
+      } catch (error) {
+        return { key, old, removed: error.code === 'ENOENT' || error.code === 'ENOTDIR',
+          unreadable: error.code !== 'ENOENT' && error.code !== 'ENOTDIR' };
+      }
+    }
+
+    dropDocument(id) {
+      this.sql.dropWords.run(id);
+      this.sql.dropShort.run(id);
+      this.sql.dropRefs.run(id);
+      this.sql.dropAliases.run(id);
+    }
+
+    drop(row) {
+      if (row.kind === 'md') {
+        this.dropDocument(row.id);
+        this.noteCount--;
+      }
+      this.sql.dropEntry.run(row.id);
+    }
+
+    write(record, seen) {
+      const { key, old, st, kind, changed, text } = record;
+      if (record.unreadable) {
+        if (old) this.sql.seen.run(seen, old.id, seen);
+        this.complete = false;
+        this.errors++;
+        return;
+      }
+      if (record.removed) {
+        if (old?.kind !== 'dir' && old) this.drop(old);
+        return;
+      }
+      if (!changed) {
+        this.sql.seen.run(seen, old.id, seen);
+        return;
+      }
+      const rel = key.slice(2);
+      const name = key === ASSETS ? '附件（外部目录）' :
+        (kind === 'md' ? path.basename(rel, path.extname(rel)) : path.basename(rel));
+      const { id } = this.sql.upsert.get(key, this.parent(key), name, normalize(name), kind,
+        st.mtimeMs, st.ctimeMs, st.size, seen);
+      if (old?.kind === 'md') this.dropDocument(id);
+      if (kind === 'md') {
+        this.sql.words.run(id, text.title, text.body);
+        this.sql.short.run(id, text.shortTitle, text.shortBody);
+        for (const term of text.refs) this.sql.ref.run(term, id);
+        for (const alias of new Set(text.aliases.map(normalize))) this.sql.alias.run(alias, id);
+      }
+      this.noteCount += Number(kind === 'md') - Number(old?.kind === 'md');
+    }
+
+    async batch(keys, queueDirectories) {
+      const records = await Promise.all(keys.map((key) => this.prepare(key)));
+      this.transaction(() => {
+        for (const record of records) {
+          this.write(record, this.generation);
+          if (queueDirectories && (record.kind === 'dir' || record.old?.kind === 'dir')) {
+            this.sql.queue.run(record.key);
+          }
+        }
+        this.sql.setState.run('errors', this.errors);
+      });
+      this.scanned += keys.length;
+      return records;
+    }
+
+    async scanFolder(key) {
+      // 每次打开目录使用新的标记，单独校准目录时也能识别上一轮留下的条目。
+      await this.enqueue(() => {
+        this.generation++;
+        this.sql.setState.run('generation', this.generation);
+      });
+      let dir;
+      let inaccessible = false;
+      try { dir = await fs.promises.opendir(this.absolute(key)); }
+      catch (error) {
+        inaccessible = key === ROOT || key === ASSETS || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR');
+      }
+      if (dir) {
+        try {
+          let keys = [];
+          for await (const item of dir) {
+            if (item.name.startsWith('.') || (!item.isFile() && !item.isDirectory())) continue;
+            keys.push(key + (key.length > 2 ? '/' : '') + item.name);
+            if (keys.length === BATCH) {
+              await this.enqueue(() => this.batch(keys, true));
+              keys = [];
+              await new Promise(setImmediate);
+            }
+          }
+          if (keys.length) await this.enqueue(() => this.batch(keys, true));
+        } catch { inaccessible = true; }
+      }
+      if (!inaccessible) {
+        // 每批只处理当前目录受影响的条目。消失的子目录再进入扫描队列。
+        let old;
+        do {
+          old = await this.enqueue(() => this.transaction(() => {
+            const rows = this.sql.staleChildren.all(key, dir ? this.generation : -1);
+            for (const row of rows) {
+              if (row.key === ASSETS && dir) {
+                this.sql.seen.run(this.generation, row.id, this.generation);
+                continue;
+              }
+              if (row.kind === 'dir') this.sql.queue.run(row.key);
+              this.drop(row);
+            }
+            return rows;
+          }));
+          if (old.length) await new Promise(setImmediate);
+        } while (old.length);
+      }
+      await this.enqueue(() => this.transaction(() => {
+        if (inaccessible) {
+          this.errors++;
+          this.sql.setState.run('errors', this.errors);
+        }
+        this.sql.dequeue.run(key);
+      }));
+    }
+
+    reconcile(full = true) {
+      if (this.scanning) return this.status();
+      const wasComplete = this.complete;
+      this.complete = false;
+      this.scanned = 0;
+      const work = async () => {
+        // 目录变更也会排队。只有持久化的全量标记能证明正在续跑首次扫描。
+        if (!this.state('full_scan') && (full || !wasComplete)) {
+          this.errors = 0;
+          await this.enqueue(() => this.transaction(() => {
+            this.sql.setState.run('errors', 0);
+            this.sql.setState.run('full_scan', 1);
+            this.sql.queue.run(ROOT);
+            if (this.assets) {
+              // 附件目录可位于笔记目录以外。
+              this.sql.queue.run(ASSETS);
+            }
+          }));
+          if (this.assets) await this.enqueue(() => this.batch([ASSETS], false));
+        }
+        let next;
+        while ((next = this.sql.queued.get())) {
+          await this.scanFolder(next.key);
+        }
+        this.sql.setState.run('full_scan', 0);
+        this.complete = this.errors === 0;
+      };
+      this.scanning = work().catch((error) => {
+        this.errors++;
+        this.problem = error.message;
+      }).finally(() => { this.scanning = null; });
+      return this.status();
+    }
+
+    async update(paths) {
+      const keys = Array.from(new Set(paths.map((abs) => this.keyFor(abs))
+        .filter((key) => key && key.length > 2 && !key.slice(2).split('/').some((part) => part.startsWith('.')))));
+      let needsScan = false;
+      for (let i = 0; i < keys.length; i += BATCH) {
+        const part = keys.slice(i, i + BATCH);
+        const records = await this.enqueue(async () => {
+          // 拖入新路径时父目录可能还没有文件监听事件。补齐目录链。
+          const parents = new Set();
+          for (const key of part) {
+            let parent = this.parent(key);
+            while (parent !== ROOT && parent !== ASSETS && !this.sql.entry.get(parent)) {
+              parents.add(parent);
+              parent = this.parent(parent);
+            }
+          }
+          if (parents.size) await this.batch(Array.from(parents).reverse(), true);
+          return this.batch(part, true);
+        });
+        needsScan ||= records.some((r) => r.kind === 'dir' || r.old?.kind === 'dir' || r.unreadable);
+      }
+      if (needsScan || this.sql.queued.get()) this.reconcile(false);
+      return this.status();
+    }
+
+    page(key, sort, offset, limit) {
+      const variants = { name: 'sorted_name', mtime: 'mtime', ctime: 'ctime' };
+      const [field, direction] = String(sort || '').split('-');
+      const column = variants[field] || 'mtime';
+      const order = direction === 'asc' ? 'ASC' : 'DESC';
+      // 子目录和文件各走覆盖索引，避免每次展开都排序整棵树。
+      const directories = this.db.prepare(`SELECT key,name,kind,mtime,ctime FROM entries
+        WHERE parent=? AND kind='dir' ORDER BY sorted_name,id LIMIT ? OFFSET ?`).all(key, limit + 1, offset);
+      if (directories.length > limit) return within(directories.map((r) => this.describe(r)), offset, limit);
+      const count = offset && directories.length === 0 ? this.db.prepare(
+        "SELECT count(*) AS n FROM entries WHERE parent=? AND kind='dir'").get(key).n : offset + directories.length;
+      const files = this.db.prepare(`SELECT key,name,kind,mtime,ctime FROM entries
+        WHERE parent=? AND kind='md' ORDER BY ${column} ${order},id ${order} LIMIT ? OFFSET ?`)
+        .all(key, limit + 1 - directories.length, Math.max(0, offset - count));
+      const joined = directories.concat(files);
+      if (joined.length <= limit) {
+        const notesBefore = Math.max(0, offset - count) + files.length;
+        const noteCount = this.db.prepare("SELECT count(*) AS n FROM entries WHERE parent=? AND kind='md'").get(key).n;
+        joined.push(...this.db.prepare(`SELECT key,name,kind,mtime,ctime FROM entries
+          WHERE parent=? AND kind='file' ORDER BY ${column} ${order},id ${order} LIMIT ? OFFSET ?`)
+          .all(key, limit + 1 - joined.length, Math.max(0, notesBefore - noteCount)));
+      }
+      return within(joined.map((r) => this.describe(r)), offset, limit);
+    }
+
+    search(query, body, offset, limit) {
+      const q = normalize(query).trim();
+      if (!q) {
+        return within(this.sql.recent.all(limit + 1, offset).map((r) => this.describe(r)), offset, limit);
+      }
+      const size = Array.from(q).length;
+      const table = size >= 3 ? 'words' : 'short_words';
+      const term = size >= 3 ? '"' + q.replace(/"/g, '""') + '"' : shortTerms(q, size === 1);
+      const scope = body && size >= 2 ? '{title body}' : 'title';
+      // 先取当前命中页，再对当前页排序。高频词也不会排序几十万条命中。
+      const rows = this.db.prepare(`SELECT e.key,e.name,e.kind,e.mtime,e.ctime,q.score,e.sorted_name
+        FROM (SELECT rowid,bm25(${table},6.0,1.0) AS score FROM ${table} WHERE ${table} MATCH ?
+          LIMIT ? OFFSET ?) q JOIN entries e ON e.id=q.rowid`).all(scope + ' : ' + term,
+        limit + 1, offset);
+      const page = within(rows, offset, limit);
+      page.rows.sort((a, b) => Number(b.sorted_name === q) - Number(a.sorted_name === q) || a.score - b.score);
+      return { ...page, rows: page.rows.map((r) => this.describe(r)) };
+    }
+
+    referencePage(term, after, limit) {
+      const rows = this.sql.refs.all(normalize(term), after, limit + 1);
+      return within(rows.map((r) => ({ id: r.id, abs: this.absolute(r.key) })), 0, limit, rows[limit - 1]?.id);
+    }
+
+    uniqueNote(name) {
+      if (!this.complete) return null;
+      const normalized = normalize(name);
+      const rows = this.db.prepare("SELECT key FROM entries WHERE kind='md' AND sorted_name=? LIMIT 2").all(normalized);
+      if (rows.length) return rows.length === 1 ? this.absolute(rows[0].key) : null;
+      const aliases = this.db.prepare('SELECT e.key FROM aliases a JOIN entries e ON e.id=a.id WHERE a.term=? LIMIT 2')
+        .all(normalized);
+      return aliases.length === 1 ? this.absolute(aliases[0].key) : null;
+    }
+
+    sharedAssets(assets, excluded, includeVaultAssets = false) {
+      if (!this.complete || this.scanning) return assets;
+      const ignored = Array.from(new Set(excluded.map((abs) => this.keyFor(abs)).filter(Boolean)));
+      // 分批移动时排除同一批的源笔记；维持保守的同名附件保护。
+      const matched = this.db.prepare(`SELECT 1 FROM refs r JOIN entries e ON e.id=r.id
+        WHERE r.term=? AND e.key NOT IN (SELECT value FROM json_each(?)) LIMIT 1`);
+      const excludedJson = JSON.stringify(ignored);
+      return assets.filter((abs) => (!includeVaultAssets && !this.keyFor(abs)) ||
+        !!matched.get(refKey(abs), excludedJson));
+    }
+
+    orphanAssets(directory) {
+      if (!this.complete || this.scanning) return null;
+      const key = this.keyFor(directory);
+      if (!key) return null;
+      const prefix = key.length > 2 ? key + '/' : key;
+      return this.db.prepare(`SELECT e.key,e.name,e.kind,e.size,e.mtime,e.ctime FROM entries e
+        WHERE e.kind='file' AND e.key>=? AND e.key<? AND NOT EXISTS (
+          SELECT 1 FROM refs r WHERE r.term=ev_reference_key(e.name)) ORDER BY e.mtime DESC`)
+        .all(prefix, prefix + '\u{10FFFF}').map((r) => this.describe(r));
+    }
+  }
+
+  function serve(options, on, send) {
+    let catalog;
+    try {
+      catalog = new Catalog(options);
+      if (!options.manual) catalog.reconcile();
+    } catch (error) {
+      send({ fatal: error.message });
+      return;
+    }
+    send({ ready: true });
+    on(async ({ id, method, args }) => {
+      try {
+        let value;
+        switch (method) {
+          case 'status': value = { ...catalog.status(), problem: catalog.problem }; break;
+          case 'page': value = catalog.page(...args); break;
+          case 'search': value = catalog.search(...args); break;
+          case 'refs': value = catalog.referencePage(...args); break;
+          case 'unique': value = catalog.uniqueNote(...args); break;
+          case 'shared': value = catalog.sharedAssets(...args); break;
+          case 'orphans': value = catalog.orphanAssets(...args); break;
+          case 'update': value = await catalog.update(...args); break;
+          case 'reconcile': value = catalog.reconcile(); break;
+          default: throw new Error('Unknown index operation');
+        }
+        send({ id, value });
+      } catch (error) {
+        send({ id, error: error.message });
+      }
+    });
+  }
+
+  function openIndex(options, onError) {
+    const bootstrap = '(' + createLargeIndexSupport.toString() + ')(require).runWorker();';
+    let transport;
+    let sequence = 0;
+    let closed = false;
+    let failure = null;
+    const pending = new Map();
+    function fail(error) {
+      failure = error;
+      for (const { reject } of pending.values()) reject(error);
+      pending.clear();
+      if (!closed) onError?.(error);
+    }
+    const connect = (fallback) => new Promise((resolve, reject) => {
+      if (closed) { reject(new Error('Index closed')); return; }
+      const executable = fallback && [process.env.EXTERNAL_VAULT_NODE, '/opt/homebrew/bin/node', '/usr/local/bin/node']
+        .find((file) => file && fs.existsSync(file));
+      if (fallback && !executable) {
+        reject(new Error('找不到支持 SQLite FTS5 的 Node.js'));
+        return;
+      }
+      try {
+        transport = fallback
+          ? spawn(executable, ['--no-warnings', '-e', bootstrap, '--', '--external-vault-index', JSON.stringify(options)],
+            { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+          : new Worker(bootstrap, { eval: true, workerData: { externalVaultIndex: options } });
+      } catch (error) { reject(error); return; }
+      const current = transport;
+      let connected = false;
+      const stop = (error) => {
+        if (!connected) reject(error);
+        else if (transport === current) fail(error);
+      };
+      current.on('message', (message) => {
+        if (message.fatal) {
+          current.terminate?.();
+          current.kill?.();
+          stop(new Error(message.fatal));
+        } else if (message.ready) {
+          connected = true;
+          resolve();
+        } else {
+          const handlers = pending.get(message.id);
+          if (!handlers) return;
+          pending.delete(message.id);
+          if (message.error) handlers.reject(new Error(message.error));
+          else handlers.resolve(message.value);
+        }
+      });
+      current.on('error', stop);
+      current.on('exit', () => stop(new Error('索引进程已退出')));
+    });
+    const ready = connect(false).catch(() => connect(true));
+    ready.catch(fail);
+    return {
+      root: options.root,
+      async request(method, ...args) {
+        await ready;
+        if (closed) throw new Error('Index closed');
+        if (failure) throw failure;
+        return new Promise((resolve, reject) => {
+          const id = ++sequence;
+          pending.set(id, { resolve, reject });
+          try {
+            const message = { id, method, args };
+            if (transport.postMessage) transport.postMessage(message);
+            else transport.send(message, (error) => {
+              if (!error) return;
+              pending.delete(id);
+              reject(error);
+            });
+          } catch (error) { pending.delete(id); reject(error); }
+        });
+      },
+      close() {
+        closed = true;
+        fail(new Error('Index closed'));
+        transport?.terminate?.();
+        transport?.kill?.();
+      },
+    };
+  }
+
+  function runWorker() {
+    if (!isMainThread && workerData?.externalVaultIndex) {
+      serve(workerData.externalVaultIndex, (fn) => parentPort.on('message', fn), (data) => parentPort.postMessage(data));
+    } else if (process.argv[1] === '--external-vault-index' && process.send) {
+      serve(JSON.parse(process.argv[2]), (fn) => process.on('message', fn), (data) => process.send(data));
+    }
+  }
+
+  return { openIndex, refKey, localTarget, runWorker };
+}
+
 class ExternalFileImagePlugin extends obsidian.Plugin {
   async onload() {
     const raw = await this.loadData();
@@ -1662,10 +2295,11 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       }
     } catch (e) { /* noop */ }
 
+    this.startLargeIndex();
     this.startExternalWatcher();
     this.register(() => {
-      try { if (this._extWatcher) this._extWatcher.close(); } catch (e) { /* noop */ }
-      this._extWatcher = null;
+      this.stopExternalWatchers();
+      this.stopLargeIndex();
     });
 
     this.patchOpenLinkText();
@@ -1694,10 +2328,13 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     this.setupExternalTabBadge();
     // 预热外部文件名缓存，让裸 [[文件名]] 的 hover 预览能解析
     if (!this.isMobile) {
-      window.setTimeout(() => { this.listExternalEntries().catch(() => {}); }, 1200);
+      const warmup = window.setTimeout(() => {
+        if (!this.settings.largeLibraryIndex) this.listExternalEntries().catch(() => {});
+      }, 1200);
+      this.register(() => window.clearTimeout(warmup));
     }
 
-    console.log(LOG, 'loaded v1.12.20', 'md=', this.mdRel(), 'assets=', this.assetRel(),
+    console.log(LOG, 'loaded v1.12.21', 'md=', this.mdRel(), 'assets=', this.assetRel(),
       'TExternalFile=', !!(obsidian.TExternalFile));
   }
 
@@ -1848,6 +2485,9 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     if (!v) return -1;
     const dir = resolveVaultRelative(this.app, v.mdDir);
     if (!dir) return -1;
+    if (this._largeIndex?.root === dir) {
+      try { return (await this._largeIndex.request('status')).count; } catch (e) { return -1; }
+    }
     if (!this._mdCountCache) this._mdCountCache = new Map();
     const now = Date.now();
     const hit = this._mdCountCache.get(dir);
@@ -1952,6 +2592,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     this._externalNameCache = null;
     this._refIndex = new Map();
     this.ensureDirs();
+    this.startLargeIndex();
     this.startExternalWatcher();
     this.refreshExternalPanels();
   }
@@ -2103,7 +2744,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   }
 
   /** External Vault 快速菜单：目录操作 + 最近编辑的库外笔记 */
-  showExternalVaultMenu(evt) {
+  async showExternalVaultMenu(evt) {
     if (!obsidian.Menu) { this.guard(() => this.revealExternalVault()); return; }
     try {
       const menu = new obsidian.Menu();
@@ -2136,7 +2777,9 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         await navigator.clipboard.writeText(dir);
       }));
       menu.addSeparator();
-      const notes = listExternalMdFiles(mdDir, this.settings.ribbonMaxNotes);
+      const limit = Math.max(1, Math.min(100, Number(this.settings.ribbonMaxNotes) || 20));
+      const notes = this._largeIndex ? (await this._largeIndex.request('search', '', false, 0, limit)).rows :
+        listExternalMdFiles(mdDir, limit);
       if (!notes.length) {
         add('（这个文件夹里还没有 .md 文件）', null, null, true);
       } else {
@@ -2230,6 +2873,121 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     // 默认库沿用 index.json（向后兼容），其他库各用一份，避免来回切换时互相覆盖
     const name = id === 'default' ? 'index.json' : 'index-' + id + '.json';
     return path.join(root, '.obsidian', 'plugins', 'external-vault', name);
+  }
+
+  stopLargeIndex() {
+    clearTimeout(this._largeChangeTimer);
+    clearTimeout(this._largeReconcileTimer);
+    clearInterval(this._largePeriodicTimer);
+    clearInterval(this._largeRefTimer);
+    this._largeChangeTimer = null;
+    this._largeReconcileTimer = null;
+    this._largeChanges = new Set();
+    this._largeUpdates = 0;
+    this._largeIndex?.close();
+    this._largeIndex = null;
+  }
+
+  startLargeIndex() {
+    this.stopLargeIndex();
+    if (!this.settings.largeLibraryIndex || this.isMobile) return;
+    const legacy = this.externalIndexPath();
+    const root = this.externalMdDir();
+    const assets = this.externalAssetDir();
+    if (!legacy || !root) return;
+    try {
+      const { createHash } = require('node:crypto');
+      const pluginDir = path.dirname(legacy);
+      this._largeSupport = createLargeIndexSupport(require);
+      const id = createHash('sha256').update(JSON.stringify([root, assets])).digest('hex').slice(0, 20);
+      this._largeIndex = this._largeSupport.openIndex({
+        root, assets, dbFile: path.join(pluginDir, 'large-index-data', id + '-v1.sqlite'),
+      }, (error) => this.dbg('磁盘索引不可用', error.message));
+      this._largePeriodicTimer = window.setInterval(() => this.reconcileLargeIndex(), 30 * 60 * 1000);
+      this._largeRefTimer = window.setInterval(() => {
+        this.finishPendingIndexRewrites().catch((e) => this.dbg('补齐引用失败', e.message));
+      }, 5000);
+    } catch (error) {
+      this.reportError(error);
+    }
+  }
+
+  reconcileLargeIndex() {
+    const index = this._largeIndex;
+    if (!index || this._largeReconcileTimer) return;
+    this._largeReconcileTimer = window.setTimeout(() => {
+      index.request('reconcile').catch((e) => this.dbg('磁盘索引校准失败', e.message))
+        .finally(() => { if (this._largeIndex === index) this._largeReconcileTimer = null; });
+    }, 400);
+  }
+
+  queueLargeChange(abs) {
+    this._largeChanges.add(abs);
+    if (this._largeChangeTimer) return;
+    const index = this._largeIndex;
+    this._largeChangeTimer = window.setTimeout(() => {
+      this._largeChangeTimer = null;
+      if (this._largeIndex !== index) return;
+      this.updateLargeIndex([]).then(() => {
+        if (this._largeIndex === index) this.refreshExternalPanels();
+      }).catch((e) => this.dbg('磁盘索引增量更新失败', e.message));
+    }, 250);
+  }
+
+  async updateLargeIndex(paths) {
+    const index = this._largeIndex;
+    if (!index) return null;
+    const batch = new Set([...this._largeChanges, ...paths]);
+    this._largeChanges.clear();
+    clearTimeout(this._largeChangeTimer);
+    this._largeChangeTimer = null;
+    if (!batch.size) return index.request('status');
+    this._largeUpdates++;
+    try { return await index.request('update', Array.from(batch)); }
+    catch (error) {
+      if (this._largeIndex === index) this.reconcileLargeIndex();
+      throw error;
+    } finally {
+      if (this._largeIndex === index) this._largeUpdates--;
+    }
+  }
+
+  async queuePendingIndexRewrites(root, records) {
+    const bySource = new Map((this.settings.pendingIndexRewrites || [])
+      .filter((r) => r.root === root).map((r) => [r.src, r]));
+    for (const record of records) {
+      for (const previous of bySource.values()) {
+        if (previous.dest === record.src) previous.dest = record.dest;
+      }
+      bySource.set(record.src, { src: record.src, dest: record.dest, root });
+    }
+    this.settings.pendingIndexRewrites = (this.settings.pendingIndexRewrites || [])
+      .filter((r) => r.root !== root).concat(Array.from(bySource.values()));
+    await this.saveData(this.settings);
+  }
+
+  async finishPendingIndexRewrites() {
+    const index = this._largeIndex;
+    if (!index || this._pendingIndexRewriteBusy || this._transferRunning) return;
+    const records = (this.settings.pendingIndexRewrites || []).filter((r) => r.root === index.root);
+    if (!records.length) return;
+    this._pendingIndexRewriteBusy = true;
+    const task = (this._transferQueue || Promise.resolve()).then(async () => {
+      const status = await index.request('status');
+      if (this._largeIndex !== index || !status.complete || this._largeUpdates ||
+        this._largeChanges.size || this._largeReconcileTimer) return;
+      const valid = [];
+      for (const record of records) {
+        if (await fs.promises.stat(record.dest).then((s) => s.isFile(), () => false)) valid.push(record);
+      }
+      if (this._largeIndex !== index) return;
+      if (valid.length) await this.rewriteExternalReferrers(valid);
+      const finished = new Set(records);
+      this.settings.pendingIndexRewrites = this.settings.pendingIndexRewrites.filter((r) => !finished.has(r));
+      await this.saveData(this.settings);
+    }).finally(() => { this._pendingIndexRewriteBusy = false; });
+    this._transferQueue = task.catch(() => {});
+    await task;
   }
 
   indexStorageDir() {
@@ -2454,79 +3212,51 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     }
   }
 
-  /** 移动/删除后立刻从内存索引里去掉已消失的源文件，落盘防抖（20 万条重写一次很贵） */
-  updateIndexAfterMove(records) {
-    const idx = this._indexCache && this._indexCache.data;
-    if (!idx || !Array.isArray(idx.files)) return;
-    const gone = new Set((records || []).map((r) => path.resolve(r.src)));
-    if (!gone.size) return;
-    const removedEntries = [];
-    idx.files = idx.files.filter((f) => {
-      const hit = gone.has(path.resolve(f.abs));
-      if (hit) removedEntries.push(f);
-      return !hit;
-    });
-    for (const f of removedEntries) this.shardBucketRemove(f);
-    // 移出的笔记要补进索引，否则面板刷新后看不到它
-    const mdDir = this.externalMdDir();
-    for (const r of records || []) {
-      const dest = r && r.dest ? path.resolve(r.dest) : '';
-      if (!dest || !fs.existsSync(dest) || gone.has(dest)) continue;
-      if (!this.isInsideExternalVault(dest)) continue;
-      if (idx.files.some((f) => path.resolve(f.abs) === dest)) continue;
-      let st = null;
-      try { st = fs.statSync(dest); } catch (e) { continue; }
-      const isMd = /[.](md|markdown)$/i.test(dest);
-      let assets = 0;
-      let aliases = [];
-      let links = [];
-      if (isMd) {
-        try {
-          const text = fs.readFileSync(dest, 'utf8');
-          aliases = parseFrontmatterAliases(text);
-          links = extractLinkNames(text);
-          for (const it of collectLocalAssets(text, dest, null)) {
-            if (isInsideVault(it.abs, this.app) || !fs.existsSync(it.abs)) continue;
-            assets += 1;
-          }
-        } catch (e) { /* noop */ }
-      }
-      const addedEntry = {
-        abs: dest,
-        rel: path.relative(mdDir, dest).split(path.sep).join('/'),
-        mtime: st.mtimeMs,
-        ctime: st.birthtimeMs,
-        size: st.size,
-        assets,
-        aliases,
-        links,
-        kind: isMd ? 'md' : 'file',
-      };
-      idx.files.push(addedEntry);
-      this.shardBucketAdd(addedEntry);
+  /** 复用文件监听的增量更新；磁盘上仍存在的源笔记（复制或剪切失败）继续显示。 */
+  async updateIndexAfterMove(records) {
+    if (this._largeIndex) {
+      await this.updateLargeIndex(records.flatMap(({ src, dest }) => [src, dest]));
+      this.refreshExternalPanels();
+      return;
     }
-    this._sortedCache = null;
-    this._indexByAbs = null;
-    this._linkSuggestCache = null;
-    this._switcherItemsCache = null;
-    if (this._indexSaveTimer) { try { clearTimeout(this._indexSaveTimer); } catch (e) { /* noop */ } }
-    this._indexSaveTimer = window.setTimeout(() => {
-      this._indexSaveTimer = null;
-      this.saveExternalIndex(idx.files, idx.root).catch(() => {});
-    }, 800);
+    const mdDir = this.externalMdDir();
+    if (!mdDir) return;
+    const rels = new Set();
+    for (const { src, dest } of records) {
+      for (const abs of [src, dest]) {
+        const rel = path.relative(mdDir, abs);
+        if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+        rels.add(rel.split(path.sep).join('/'));
+      }
+    }
+    if (rels.size) await this.applyExternalFsChanges(rels, true);
   }
   /** 监听当前外库目录：面板没开时也要保持索引新鲜 */
+  stopExternalWatchers() {
+    for (const watcher of [this._extWatcher, this._extAssetWatcher]) {
+      try { watcher?.close(); } catch (e) { /* noop */ }
+    }
+    this._extWatcher = this._extAssetWatcher = null;
+  }
+
   startExternalWatcher() {
     if (this.isMobile) return;
-    try { if (this._extWatcher) { this._extWatcher.close(); this._extWatcher = null; } }
-    catch (e) { /* noop */ }
+    this.stopExternalWatchers();
     const dir = this.externalMdDir();
     if (!dir || !fs.existsSync(dir)) return;
     try {
       this._extWatcher = fs.watch(dir, { recursive: true }, (evt, name) => {
-        if (name) this.onExternalFsEvent(String(name));
+        if (name && this._largeIndex) this.queueLargeChange(path.resolve(dir, String(name)));
+        else if (name) this.onExternalFsEvent(String(name));
         else this.markIndexStale();
       });
+      const assetDir = this.externalAssetDir();
+      if (this._largeIndex && assetDir && assetDir !== dir && !assetDir.startsWith(dir + path.sep)) {
+        this._extAssetWatcher = fs.watch(assetDir, { recursive: true }, (evt, name) => {
+          if (name) this.queueLargeChange(path.resolve(assetDir, String(name)));
+          else this.markIndexStale();
+        });
+      }
       this.dbg('已监听外库目录', dir);
       if (this._extPollTimer) {
         try { clearInterval(this._extPollTimer); } catch (e2) { /* noop */ }
@@ -2542,7 +3272,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   /** 监听不可用时的兜底：每 30 秒标记索引过期，交给防抖刷新 */
   startExternalPolling() {
     if (this._extPollTimer) return;
-    this._extPollTimer = window.setInterval(() => this.markIndexStale(), 30000);
+    this._extPollTimer = window.setInterval(() => this.markIndexStale(), this._largeIndex ? 300000 : 30000);
     this.register(() => {
       try { clearInterval(this._extPollTimer); } catch (e) { /* noop */ }
       this._extPollTimer = null;
@@ -2567,14 +3297,22 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
 
   /** fs.watch 拿不到文件名时，标记索引过期，交给防抖全量扫描兜底 */
   markIndexStale() {
+    if (this._largeIndex) { this.reconcileLargeIndex(); return; }
     this._indexStale = true;
     this.scheduleIndexRefresh();
   }
 
-  async applyExternalFsChanges(rels) {
+  applyExternalFsChanges(rels, refreshNow = false) {
+    const update = (this._externalFsQueue || Promise.resolve())
+      .then(() => this.applyExternalFsBatch(rels, refreshNow));
+    this._externalFsQueue = update.catch(() => {});
+    return update;
+  }
+
+  async applyExternalFsBatch(rels, refreshNow) {
     const idx = this._indexCache && this._indexCache.data;
     const mdDir = this.externalMdDir();
-    if (!idx || !Array.isArray(idx.files) || !mdDir) return;
+    if (!idx || !Array.isArray(idx.files) || !mdDir || idx.root !== mdDir) return;
     // 20 万条 Map 建一次就够：编辑一篇不必重建全表
     if (!this._indexByAbs || this._indexByAbs.src !== idx.files) {
       const m = new Map();
@@ -2665,7 +3403,14 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       touched = true;
       this._indexAbsSet = null;
     }
-    if (!touched) return;
+    if (!touched) {
+      if (refreshNow && this._panelRefreshTimer) {
+        clearTimeout(this._panelRefreshTimer);
+        this._panelRefreshTimer = null;
+        this.refreshExternalPanels();
+      }
+      return;
+    }
     this._sortedCache = null;
     // 条目有增删时 [[ 补全的缓存必须失效（数组是原地修改，身份不变）
     this._linkSuggestCache = null;
@@ -2690,6 +3435,11 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     }, 5000);
     // 面板刷新也防抖：避免边打字边重建列表
     if (this._panelRefreshTimer) { try { clearTimeout(this._panelRefreshTimer); } catch (e) { /* noop */ } }
+    if (refreshNow) {
+      this._panelRefreshTimer = null;
+      this.refreshExternalPanels();
+      return;
+    }
     this._panelRefreshTimer = window.setTimeout(() => {
       this._panelRefreshTimer = null;
       this.refreshExternalPanels();
@@ -2715,10 +3465,12 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     this._vaultRefIndex = new Map();
     this._vaultRefByFile = new Map();
     this._vaultRefDirty = false;
-    let i = 0;
+    let sliceStart = Date.now();
     for (const f of vault.getMarkdownFiles()) {
-      i += 1;
-      if (i % 500 === 0) await yieldToUI();
+      if (Date.now() - sliceStart >= 8) {
+        await yieldToUI();
+        sliceStart = Date.now();
+      }
       this.indexVaultFileInto(f, path.resolve(vRoot, f.path));
     }
     try { this._vaultRefCount = vault.getMarkdownFiles().length; } catch (e) { this._vaultRefCount = -1; }
@@ -2738,7 +3490,11 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       if (!raw) continue;
       // 只按文件名索引：库外文件不在 vault 索引里，链接常写成 ../External Vault/名字.md
       const base = path.basename(raw, path.extname(raw)).trim();
-      if (base) keys.add(base);
+      if (base) {
+        keys.add(base);
+        keys.add(base.normalize('NFKC').toLowerCase());
+        keys.add(path.basename(raw).normalize('NFKC').toLowerCase());
+      }
     }
     const old = this._vaultRefByFile.get(abs);
     if (old) {
@@ -2798,7 +3554,9 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const ok = await this.ensureVaultRefIndex();
     if (ok && vRoot) {
       for (const name of byName.keys()) {
-        for (const abs of this._vaultRefIndex.get(name) || []) {
+        const keys = new Set([name, name.normalize('NFKC').toLowerCase()]);
+        const refs = Array.from(keys).flatMap((key) => Array.from(this._vaultRefIndex.get(key) || []));
+        for (const abs of refs) {
           let f = null;
           try {
             f = this.app.vault.getAbstractFileByPath(
@@ -2814,10 +3572,11 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       }
     }
     for (const name of byName.keys()) {
+      if (this._largeIndex) break;
       for (const abs of (this._refIndex && this._refIndex.get(name)) || []) push(abs, null);
     }
     // 旧版索引没有 links 字段时 _refIndex 为空，退回全量扫描，避免漏改
-    if (!this._refIndex) {
+    if (!this._largeIndex && !this._refIndex) {
       try {
         const entries = await this.listExternalEntries();
         for (const e of entries) if (e.kind === 'md') push(e.abs, null);
@@ -3226,6 +3985,14 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const assetDir = this.externalAssetDir();
     const mdDir = this.externalMdDir();
     if (!assetDir || !fs.existsSync(assetDir)) return [];
+    if (this._largeIndex) {
+      await this.updateLargeIndex([]);
+      const entries = await this._largeIndex.request('orphans', assetDir);
+      if (!entries || this._largeReconcileTimer) return [];
+      const assets = entries.map((entry) => entry.abs);
+      const inUse = await this.sharedAssets(assets, []);
+      return entries.filter((entry) => !inUse.has(entry.abs));
+    }
     // 快路径：索引里有每篇的 links，反查即可，不读任何正文。
     // 只在库足够大（>5000 篇）时启用：小库直接扫更准，也足够快。
     const ORPHAN_INDEX_MIN = 5000;
@@ -3439,7 +4206,12 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         this.saveExternalIndex(idx.files, idx.root).catch(() => {});
       }, 1500);
     }
-    try { await this.rewriteLinksForRename(abs, dest); } catch (e) { this.dbg('重命名后改写链接失败', e.message); }
+    try {
+      if (this._largeIndex) {
+        await this.rewriteExternalReferrers([{ src: abs, dest }]);
+        await this.updateLargeIndex([abs, dest]);
+      } else await this.rewriteLinksForRename(abs, dest);
+    } catch (e) { this.dbg('重命名后改写链接失败', e.message); }
     this.refreshExternalPanels();
     return true;
   }
@@ -3576,6 +4348,73 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     });
   }
 
+  rewriteIndexedLinks(chunk, moves, from, vRoot, file) {
+    const { refKey, localTarget } = this._largeSupport;
+    const same = (a, b) => path.resolve(a) === path.resolve(b);
+    const find = (raw, wiki) => {
+      const link = localTarget(raw, wiki);
+      if (!link?.target) return null;
+      const candidates = moves.get(refKey(link.target)) || (wiki && moves.get(refKey(link.target + '.md')));
+      if (!candidates) return null;
+      if (wiki && file) {
+        const resolved = this.app.metadataCache?.getFirstLinkpathDest?.(link.target, file.path);
+        if (resolved) {
+          const external = externalAbsFromFile(resolved, this.app);
+          const abs = external || path.resolve(vRoot, resolved.path);
+          return { move: candidates.find((r) => same(r.src, abs)), link };
+        }
+      }
+      const direct = path.resolve(path.dirname(from), link.target);
+      const root = file ? vRoot : this.externalMdDir();
+      const roots = wiki && root ? [direct, path.resolve(root, link.target)] : [direct];
+      for (const abs of roots) {
+        const possible = candidates.find((r) => same(r.src, abs) ||
+          (wiki && !isMdPath(link.target) && same(r.src.slice(0, -path.extname(r.src).length), abs)));
+        if (possible) return { move: possible, link };
+      }
+      // 外库未限定路径的双链，只有索引证明同名词条唯一时才改写。
+      if (wiki && !link.target.includes('/')) {
+        return { move: candidates.find((r) => r.uniqueExternal), link };
+      }
+      return null;
+    };
+    const replacement = (hit, text) => {
+      const { dest } = hit.move;
+      const label = text || path.basename(hit.move.src, path.extname(hit.move.src));
+      const stem = path.basename(dest, path.extname(dest));
+      const hash = hit.link.hash;
+      if (isInsideVault(dest, this.app) && !/[\[\]|]/.test(dest + label)) {
+        const rel = path.relative(vRoot, dest).split(path.sep).join('/');
+        return '[[' + rel.slice(0, -path.extname(rel).length) + hash +
+          (label === stem ? '' : '|' + label) + ']]';
+      }
+      const anchor = hash ? '#' + encodeURIComponent(hash.slice(1)) : '';
+      return '[' + label + '](' + externalLinkBetween(dest, from) + anchor + ')';
+    };
+    const wiki = /\[\[([^\]|#]+)(#[^\]|]*)?(?:\|([^\]]*))?\]\]/g;
+    const markdown = /\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g;
+    // 一次匹配原始链接，避免刚改成 Markdown 的双链又被下一步当作源链接处理。
+    const links = new RegExp('(?:' + wiki.source + ')|(?:' + markdown.source + ')', 'g');
+    return chunk.replace(links, (original, target, hash, alias, label, href) => {
+      const hit = target ? find(target + (hash || ''), true) : find(href, false);
+      return hit?.move ? replacement(hit, target ? alias : label) : original;
+    });
+  }
+
+  rebaseMovedNoteLinks(content, plan, destinations) {
+    const { localTarget } = this._largeSupport;
+    return mapOutsideCode(content, (chunk) => chunk.replace(
+      /\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)/g, (original, label, href) => {
+        const link = localTarget(href);
+        if (!link?.target || !isMdPath(link.target)) return original;
+        const source = path.resolve(path.dirname(plan.src), link.target);
+        const target = destinations.get(source) || (fs.existsSync(source) ? source : null);
+        if (!target) return original;
+        const anchor = link.hash ? '#' + encodeURIComponent(link.hash.slice(1)) : '';
+        return '[' + label + '](' + externalLinkBetween(target, plan.dest) + anchor + ')';
+      }));
+  }
+
   async rewriteExternalReferrers(records) {
     if (!records || !records.length) return 0;
     const vRoot = vaultRoot(this.app);
@@ -3585,11 +4424,23 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       byName.set(path.basename(r.src, path.extname(r.src)), r);
     }
     let changed = 0;
+    const index = this._largeIndex;
+    const moves = new Map();
+    if (index) {
+      for (const record of records) {
+        const key = this._largeSupport.refKey(record.src);
+        if (!moves.has(key)) moves.set(key, []);
+        const stem = path.basename(record.src, path.extname(record.src));
+        const unique = !isInsideVault(record.src, this.app) ? await index.request('unique', stem) : null;
+        moves.get(key).push({ ...record, uniqueExternal: unique === record.src });
+      }
+    }
     // 只定位真正提到这些名字的文件：30 万篇的库不再逐篇读盘
     const targets = await this.referrerTargets(byName);
     this.dbg('引用扫描：' + targets.length + ' 个文件，目标 ' +
       records.map((r) => path.basename(r.src)).join('、'));
     const rewriteOne = async (t) => {
+      if (index && records.some((r) => t.abs === r.src || t.abs === r.dest)) return;
       // 被移动的笔记自身也要处理（自引用链接同样需要跟着改）
       let content = '';
       let editorView = null;
@@ -3607,7 +4458,9 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       } catch (e) { return; }
       let next = content;
       const referrerAbs = t.abs;
-      for (const [name, r] of byName) {
+      if (index) {
+        next = mapOutsideCode(content, (chunk) => this.rewriteIndexedLinks(chunk, moves, referrerAbs, vRoot, t.file));
+      } else for (const [name, r] of byName) {
         if (this.isInsideExternalVault(r.dest)) {
           next = mapOutsideCode(next,
             (chunk) => rewriteWikiLinksToExternal(chunk, name, r.dest, referrerAbs));
@@ -3652,6 +4505,21 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     for (let i = 0; i < targets.length; i += 16) {
       await Promise.all(targets.slice(i, i + 16).map(rewriteOne));
     }
+    if (index) {
+      const rewritten = new Set(targets.map((t) => t.abs));
+      for (const name of moves.keys()) {
+        let after = 0;
+        do {
+          const page = await index.request('refs', name, after, 64);
+          for (let i = 0; i < page.rows.length; i += 16) {
+            const batch = page.rows.slice(i, i + 16).filter(({ abs }) => !rewritten.has(abs));
+            for (const { abs } of batch) rewritten.add(abs);
+            await Promise.all(batch.map(({ abs }) => rewriteOne({ abs, file: null })));
+          }
+          after = page.next;
+        } while (after != null);
+      }
+    }
     return changed;
   }
 
@@ -3663,16 +4531,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     }
     const items = [].concat(rec.notes || []).concat(rec.assets || []);
     const res = { removed: 0, restored: 0, failed: [] };
-    for (const item of items) {
-      if (!item.dest || !fs.existsSync(item.dest)) continue;
-      try {
-        const r = await cutSourceFiles([item.dest], true);
-        res.removed += r.removed;
-        if (r.failed.length) res.failed.push(...r.failed);
-      } catch (e) {
-        res.failed.push({ path: item.dest, message: e.message });
-      }
-    }
     for (const item of items) {
       if (!item.src) continue;
       if (fs.existsSync(item.src)) { res.restored += 1; continue; }
@@ -3701,7 +4559,37 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         res.failed.push({ path: item.src, message: e.message });
       }
     }
-    this.settings.lastMove = null;
+    if (!res.failed.length && this._largeIndex) {
+      const reverse = (rec.notes || []).filter((r) => r.src && r.dest && fs.existsSync(r.dest))
+        .map((r) => ({ src: r.dest, dest: r.src }));
+      try {
+        const pending = this.settings.pendingIndexRewrites || [];
+        this.settings.pendingIndexRewrites = pending.filter((r) =>
+          !reverse.some((move) => move.src === r.dest && move.dest === r.src));
+        if (reverse.length) {
+          const status = await this.updateLargeIndex([]);
+          if (!status?.complete) await this.queuePendingIndexRewrites(this._largeIndex.root, reverse);
+          await this.rewriteExternalReferrers(reverse);
+        }
+      } catch (e) { res.failed.push({ path: items[0].src, message: e.message }); }
+    }
+    if (!res.failed.length) {
+      for (const item of items) {
+        if (!item.dest || item.ownsDest === false || !fs.existsSync(item.dest)) continue;
+        try {
+          const r = await cutSourceFiles([item.dest], true);
+          res.removed += r.removed;
+          res.failed.push(...r.failed);
+        } catch (e) { res.failed.push({ path: item.dest, message: e.message }); }
+      }
+    }
+    if (this._largeIndex) {
+      try {
+        await this.updateLargeIndex(items.flatMap(({ src, dest }) => [src, dest].filter(Boolean)));
+        this.refreshExternalPanels();
+      } catch (e) { this.dbg('撤销后索引更新失败', e.message); }
+    }
+    if (!res.failed.length) this.settings.lastMove = null;
     await this.saveData(this.settings);
     const lines = [
       rec.kind === 'delete' ? tr('已撤销上一次删除') : tr('已撤销上一次移动'),
@@ -3915,6 +4803,13 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         } catch (e) { /* noop */ }
         const abs = this.externalTargetForLink(linktext, sourcePath);
         if (abs) return this.openExternalMd(abs);
+        const bare = String(linktext || '').split('#')[0].trim().replace(/\.(md|markdown)$/i, '');
+        if (this._largeIndex && bare && !/[/:\\]/.test(bare)) {
+          return this._largeIndex.request('unique', bare).catch(() => null).then((target) => {
+            if (target) return this.openExternalMd(target);
+            return orig(linktext, sourcePath, newLeaf, openViewState);
+          });
+        }
         return orig(linktext, sourcePath, newLeaf, openViewState);
       };
       ws.__evExternalLinkPatched = true;
@@ -4129,6 +5024,10 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       cmd.callback = () => {
         try {
           if (this.settings.switcherCombined === false) { orig.call(cmd); return; }
+          if (this._largeIndex) {
+            new CombinedSwitcherModal(this.app, this, this.switcherItems(false), this._largeIndex).open();
+            return;
+          }
           const items = this.switcherItems();
           // 没有库外笔记（或索引还没建好）时，保留原生切换器，别丢它的新建笔记等功能
           if (!items.some((it) => it.kind === 'external')) { orig.call(cmd); return; }
@@ -4171,8 +5070,8 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   }
 
   /** 快速切换的候选：库内 + 库外；别名并入匹配串，不单独成行（省内存） */
-  switcherItems() {
-    const sig = this.switcherItemsSignature();
+  switcherItems(includeExternal = true) {
+    const sig = String(includeExternal) + ':' + this.switcherItemsSignature();
     if (this._switcherItemsCache && this._switcherItemsCache.sig === sig) {
       return this._switcherItemsCache.items;
     }
@@ -4193,7 +5092,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         out.push(base);
       }
     } catch (e) { /* noop */ }
-    const idx = this._indexCache && this._indexCache.data;
+    const idx = includeExternal && this._indexCache && this._indexCache.data;
     if (idx && Array.isArray(idx.files)) {
       for (const f of idx.files) {
         if (!f || f.kind !== 'md') continue;
@@ -4502,7 +5401,8 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   }
 
   async openLatestExternalMd() {
-    const notes = listExternalMdFiles(this.externalMdDir(), 1);
+    const notes = this._largeIndex ? (await this._largeIndex.request('search', '', false, 0, 1)).rows :
+      listExternalMdFiles(this.externalMdDir(), 1);
     if (!notes.length) {
       new obsidian.Notice('External Vault 里还没有 .md 文件，可用「新建库外 Markdown 文件」创建一篇', 7000);
       return null;
@@ -4991,17 +5891,16 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   /**
    * 打开刚写进 vault 的笔记。
    *
-   * 不能用 workspace.openLinkText：库内目标文件是插件用 fs 直接写盘的，
+   * 不能用 workspace.openLinkText：部分目标文件需要用 fs 直接写盘，
    * Obsidian 的 metadataCache 要等文件监视器异步纳管才认识它。此时
    * openLinkText 内部 getFirstLinkpathDest() 返回 null，会被当成「点了不存在的
    * 双链」去 fileManager.createNewFile()，撞上磁盘上已存在的文件 →
    * vault.create() 抛 "File already exists."，被 openLinkText 自己 catch 成黑色提示。
    * 所以这里先等索引就绪，拿到 TFile 后走 leaf.openFile()，完全不碰创建逻辑。
    */
-  async openImportedNote(rel, targetLeaf) {
+  async openImportedNote(rel, targetLeaf, importedFile) {
     const ws = this.app.workspace;
     const vault = this.app.vault;
-    const mc = this.app.metadataCache;
     const find = () => {
       try {
         if (vault && typeof vault.getFileByPath === 'function') {
@@ -5016,7 +5915,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       } catch (e) { /* noop */ }
       return null;
     };
-    let f = find();
+    let f = importedFile || find();
     if (!f && vault && typeof vault.on === 'function') {
       // 等 Obsidian 索引到新文件（比轮询可靠），最多 10 秒
       f = await new Promise((resolve) => {
@@ -5065,10 +5964,24 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
    * 通用转移：MD 连同它引用的本地附件一起搬，链接按目标位置重写。
    * 三阶段：统一扫描分配目标名（共享附件只搬一次）→ 统一写盘 → 最后才动源文件。
    */
-  async executeTransfer(mdPaths, direction, opts) {
+  executeTransfer(mdPaths, direction, opts) {
+    // 目标名分配、剪切和撤销记录共用状态，同一时间只执行一次转移。
+    const transfer = (this._transferQueue || Promise.resolve())
+      .then(async () => {
+        this._transferRunning = true;
+        try { return await this.runTransfer(mdPaths, direction, opts); }
+        finally { this._transferRunning = false; }
+      });
+    this._transferQueue = transfer.catch(() => {});
+    return transfer;
+  }
+
+  async runTransfer(mdPaths, direction, opts) {
     const options = opts || {};
     // 右键菜单会传入自己的目标目录；命令面板走默认 vaultPaths()
     const { vRoot, mdDestDir, assetDestDir, relAssetDir } = options.paths || this.vaultPaths(direction);
+    const doMove = typeof options.moveSource === 'boolean'
+      ? options.moveSource : this.settings.moveSourceAfterTransfer;
 
     const plans = [];
     const assetMap = new Map(); // 源附件绝对路径 → 目标绝对路径
@@ -5080,37 +5993,73 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       try { content = await fs.promises.readFile(src, 'utf8'); }
       catch (e) { console.warn(LOG, '读取失败', src, e.message); continue; }
       // 找不到源文件的附件引用会保持原样 → 转移后是裂图，真剪切前先记下来提示用户
-      missingRefs += countMissingAssetRefs(content, src, direction === 'out' ? this.app : null);
+      const sourceApp = isInsideVault(src, this.app) ? this.app : null;
+      missingRefs += countMissingAssetRefs(content, src, sourceApp);
       // 只有源在库内时才用 metadataCache 解析 wikilink，避免误把库内同名文件搬走
-      const items = collectLocalAssets(content, src, direction === 'out' ? this.app : null);
+      const items = collectLocalAssets(content, src, sourceApp);
       for (const it of items) {
         if (!assetMap.has(it.abs)) {
-          assetMap.set(it.abs, allocName(assetDestDir, path.basename(it.abs), usedAsset, it.abs));
+          assetMap.set(it.abs, await allocName(assetDestDir, path.basename(it.abs), usedAsset, it.abs));
         }
       }
-      plans.push({ src, dest: allocName(mdDestDir, path.basename(src), usedMd), content, items });
+      const dest = await allocName(mdDestDir, path.basename(src), usedMd);
+      plans.push({ src, dest, content, items });
     }
     if (!plans.length) throw new Error('没有可读取的 Markdown 文件');
 
+    // 复用本次已经解析出的附件。只复制时，源附件天然保留，无需检查共享引用。
+    const keep = doMove && (options.protectSharedAssets || this._largeIndex)
+      ? await this.sharedAssets(Array.from(assetMap.keys()), plans.map((p) => p.src))
+      : new Set();
     await fs.promises.mkdir(mdDestDir, { recursive: true });
     await fs.promises.mkdir(assetDestDir, { recursive: true });
+    const createdAssets = new Set();
     for (const [srcAbs, destAbs] of assetMap) {
-      await fs.promises.copyFile(srcAbs, destAbs);
+      if (srcAbs === destAbs) continue;
+      try {
+        await fs.promises.copyFile(srcAbs, destAbs, fs.constants.COPYFILE_EXCL);
+        createdAssets.add(destAbs);
+      } catch (error) {
+        if (error.code !== 'EEXIST' || !(await sameFileContent(srcAbs, destAbs))) throw error;
+      }
       this.dbg('asset', srcAbs, '→', destAbs);
     }
+    const destinations = this._largeIndex ? new Map(plans.map(({ src, dest }) => [src, dest])) : null;
     for (const p of plans) {
-      const text = rewriteContent(p.content, p.items, assetMap, relAssetDir, this.settings.linkStyle);
-      await fs.promises.writeFile(p.dest, text, 'utf8');
+      let text = rewriteContent(p.content, p.items, assetMap, relAssetDir, this.settings.linkStyle);
+      if (destinations) text = this.rebaseMovedNoteLinks(text, p, destinations);
+      const vault = this.app.vault;
+      const rel = path.relative(vRoot, p.dest).split(path.sep).join('/');
+      const parent = path.posix.dirname(rel);
+      if (direction === 'in' && isInsideVault(p.dest, this.app) && typeof vault.create === 'function' &&
+        (parent === '.' || vault.getAbstractFileByPath(parent)?.children)) {
+        // 由 Obsidian 直接返回目标 TFile，已打开的标签无需等文件监听器发现新笔记。
+        p.importedFile = await vault.create(rel, text);
+      } else {
+        // 刚建的目标目录可能还没有进入 Obsidian 的目录树。
+        await fs.promises.writeFile(p.dest, text, { encoding: 'utf8', flag: 'wx' });
+      }
       this.dbg('note', p.src, '→', p.dest);
     }
 
-    const doMove = typeof options.moveSource === 'boolean'
-      ? options.moveSource : this.settings.moveSourceAfterTransfer;
     let cut = { removed: 0, trashed: 0, failed: [] };
     const keptOutside = [];
     let skipped = '';
     let openedInPlace = false;
-    if (doMove) {
+    let waitingForImportedNote = false;
+    const records = plans.map(({ src, dest }) => ({ src, dest }));
+    const indexed = this._largeIndex;
+    if (indexed) {
+      try {
+        const status = await this.updateLargeIndex([]);
+        if (!status?.complete || this._largeReconcileTimer) await this.queuePendingIndexRewrites(indexed.root, records);
+        await this.rewriteExternalReferrers(records);
+      } catch (error) {
+        // 源路径仍在时可重试，避免引用校验失败后移走原件。
+        skipped = '外库引用校验失败，已保留源文件：' + error.message;
+      }
+    }
+    if (doMove && !skipped) {
       const destFiles = new Set(plans.map((p) => p.dest).concat(Array.from(assetMap.values())));
       // 删源前的最后一道闸：目标文件必须全部确实写盘，否则保留源文件
       const missing = Array.from(destFiles).filter((p) => !fs.existsSync(p));
@@ -5121,16 +6070,19 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         // 源 MD 即将被移走：先关掉指向它的标签页，避免留下裂图/已删除标签页
         let cutAllowed = true;
         if (typeof options.beforeRemove === 'function') {
-          try { openedInPlace = !!(await options.beforeRemove(plans)); }
+          try {
+            const switched = await options.beforeRemove(plans);
+            openedInPlace = switched === true;
+            waitingForImportedNote = direction === 'in' && switched === false;
+          }
           catch (e) { this.dbg('转移前切换标签页失败', e.message); }
           // 索引未就绪也照常剪切；标签等 Obsidian 索引到新文件后后台重定向
-          if (!openedInPlace && direction === 'in' && plans[0]) {
+          if (waitingForImportedNote) {
             const relIn = path.relative(vRoot, plans[0].dest).split(path.sep).join('/');
             this.watchForImportedNote(relIn, plans[0].src);
           }
         }
         // 被其他笔记共用的附件只复制、保留原件，避免弄断别人的链接
-        const keep = options.keepAssetSources instanceof Set ? options.keepAssetSources : new Set();
         // 只剪切「库内」或「外部库」里的源；两个目录之外的附件（如 ../Pictures/photo.jpg）
         // 只复制并保留原件，避免移动一篇笔记把用户自己的图片删掉
         // 「移入 External Vault」这种显式导入：允许把源笔记自己目录树里的附件一起搬走，
@@ -5195,7 +6147,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const refLine = missingRefs
       ? '\n注意：' + missingRefs + ' 个附件引用找不到源文件，未搬运、链接保持原样（可用「修复：当前库外 MD 里的图片链接」补救）'
       : '';
-    const openLine = (direction === 'in' && !opened)
+    const openLine = waitingForImportedNote
       ? '\n新笔记已写入，但索引未就绪，未能自动打开；可在文件列表里手动打开'
       : '';
     // 成功不提示：只有出现需要用户知道的问题时才弹摘要
@@ -5204,14 +6156,15 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const summary = '已' + (direction === 'in' ? '转入库' : '移出库') + ' ' + plans.length +
       ' 篇笔记 + ' + assetMap.size + ' 个附件\n目标：' + mdDestDir +
       '\n附件：' + assetDestDir +
-      (options.note ? '\n' + options.note : '') + outsideLine + refLine + moveLine + openLine;
+      (options.note ? '\n' + options.note : '') +
+      (keep.size ? '\n已保留 ' + keep.size + ' 个源附件' : '') +
+      outsideLine + refLine + moveLine + openLine;
     if (hasProblem) new obsidian.Notice(summary, 10000);
     console.log(LOG, summary);
     if (missingRefs) console.warn(LOG, missingRefs + ' 个附件引用找不到源文件，链接未重写');
     // 无论是否剪切源文件，引用链接都按新位置改写
     try {
-      const changed = await this.rewriteExternalReferrers(
-        plans.map((p) => ({ src: p.src, dest: p.dest })));
+      const changed = indexed ? 0 : await this.rewriteExternalReferrers(records);
       if (changed) this.dbg('已改写引用笔记', changed);
     } catch (e) { this.dbg('改写引用链接失败', e.message); }
     if (doMove && cut.removed > 0) {
@@ -5225,6 +6178,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         })),
         assets: Array.from(assetMap.entries()).map(([src, dest]) => ({
           src, dest,
+          ownsDest: createdAssets.has(dest),
           backup: this._moveBackups ? (this._moveBackups.get(src) || null) : null,
         })),
       };
@@ -5235,7 +6189,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       for (const p of plans) {
         const rel = path.relative(vRoot, p.dest).split(path.sep).join('/');
         let tf = null;
-        try { tf = this.app.vault.getFileByPath(rel) || this.app.vault.getAbstractFileByPath(rel); }
+        try { tf = p.importedFile || this.app.vault.getFileByPath(rel) || this.app.vault.getAbstractFileByPath(rel); }
         catch (e) { /* noop */ }
         if (!tf || tf.children) continue;
         const oldLeaf = this.findLeafByFile((f) => externalAbsFromFile(f, this.app) === p.src);
@@ -5247,9 +6201,12 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         }
       }
     }
-    // 先把移走的文件从索引里去掉，再刷新面板，避免列表与磁盘不一致
-    this.updateIndexAfterMove(plans);
-    this.refreshExternalPanels();
+    // 复用增量更新，让文件监听与转移完成时的面板刷新合并。
+    try {
+      await this.updateIndexAfterMove(indexed
+        ? records.concat(Array.from(assetMap, ([src, dest]) => ({ src, dest }))) : records);
+    }
+    catch (e) { this.dbg('转移后更新外库索引失败', e.message); }
     return {
       notes: plans.length, assets: assetMap.size, missingRefs,
       removed: cut.removed, trashed: cut.trashed, failed: cut.failed, skipped, opened,
@@ -5468,7 +6425,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
 
   /**
    * 哪些附件还被「本次不搬走」的其他笔记引用？这些只复制、不移除原件。
-   * 库内侧用 metadataCache（不读盘）；库外侧只扫源 MD 同目录。
+   * 库内侧分片遍历 metadataCache；库外优先用反向索引。
    */
   async sharedAssets(assets, excludeMdAbs) {
     const shared = new Set();
@@ -5479,13 +6436,19 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
 
     const vaultAssets = vRoot ? list.filter((a) => isInsideVault(a, this.app)) : [];
     if (vaultAssets.length) {
-      const relOf = (a) => path.relative(vRoot, a).split(path.sep).join('/');
-      const rels = new Set(vaultAssets.map(relOf));
+      const remaining = new Map(vaultAssets.map((abs) =>
+        [path.relative(vRoot, abs).split(path.sep).join('/'), abs]));
       try {
         const mc = this.app.metadataCache;
         const files = this.app.vault && typeof this.app.vault.getMarkdownFiles === 'function'
           ? this.app.vault.getMarkdownFiles() : [];
+        let sliceStart = Date.now();
         for (const f of files) {
+          if (!remaining.size) break;
+          if (Date.now() - sliceStart >= 8) {
+            await yieldToUI();
+            sliceStart = Date.now();
+          }
           if (excluded.has(path.resolve(vRoot, f.path))) continue;
           let cache = null;
           try { cache = mc && mc.getFileCache && mc.getFileCache(f); } catch (e) { /* noop */ }
@@ -5494,39 +6457,90 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
             let dest = null;
             try { dest = mc && mc.getFirstLinkpathDest && mc.getFirstLinkpathDest(r.link, f.path); }
             catch (e) { /* noop */ }
-            if (dest && rels.has(dest.path)) {
-              for (const a of vaultAssets) if (relOf(a) === dest.path) shared.add(a);
-            }
+            if (!dest || !remaining.has(dest.path)) continue;
+            shared.add(remaining.get(dest.path));
+            remaining.delete(dest.path);
+            if (!remaining.size) break;
           }
         }
       } catch (e) { this.dbg('共享附件检测（库内）失败', e.message); }
+      if (this.settings.largeLibraryIndex) {
+        const index = this._largeIndex;
+        let protectedAssets = vaultAssets;
+        if (index && this._extWatcher && !this._largeReconcileTimer) {
+          try {
+            await this.updateLargeIndex([]);
+            const used = await index.request('shared', vaultAssets, Array.from(excluded), true);
+            if (index === this._largeIndex && !this._largeChanges.size && !this._largeUpdates && !this._largeReconcileTimer) {
+              protectedAssets = used;
+            }
+          } catch (e) { this.dbg('跨库附件引用索引暂不可用', e.message); }
+        }
+        for (const abs of protectedAssets) shared.add(abs);
+      }
     }
 
     const extAssets = list.filter((a) => !isInsideVault(a, this.app));
     if (extAssets.length) {
-      const byBase = new Map(extAssets.map((a) => [path.basename(a), a]));
-      // 索引里有 links 时直接反查：全库范围、零读盘
-      if (this._refIndex && this._refIndex.size) {
-        for (const [base, abs] of byBase) {
-          for (const ref of this._refIndex.get(base) || []) {
+      if (this.settings.largeLibraryIndex) {
+        const index = this._largeIndex;
+        if (!index || !this._extWatcher || this._largeReconcileTimer) return new Set([...shared, ...extAssets]);
+        try {
+          await this.updateLargeIndex([]);
+          const paths = Array.from(excluded);
+          const used = await index.request('shared', extAssets, paths);
+          for (const abs of used) shared.add(abs);
+          if (!await this.ensureVaultRefIndex() || index !== this._largeIndex || this._largeChanges.size ||
+            this._largeUpdates || this._largeReconcileTimer) return new Set([...shared, ...extAssets]);
+          for (const abs of extAssets) {
+            const keys = [path.basename(abs), path.basename(abs, path.extname(abs))];
+            if (keys.some((name) => Array.from(this._vaultRefIndex.get(name.normalize('NFKC').toLowerCase()) || [])
+              .some((ref) => !excluded.has(ref)))) shared.add(abs);
+          }
+          // 尚未保存的库外编辑可能刚添了引用，索引只覆盖磁盘上的内容。
+          for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+            const view = leaf.view;
+            const abs = externalAbsFromFile(view?.file, this.app);
+            if (!abs || excluded.has(path.resolve(abs)) || !view.editor) continue;
+            const content = view.editor.getValue();
+            for (const asset of extAssets) if (!shared.has(asset) && content.includes(path.basename(asset))) shared.add(asset);
+          }
+          return shared;
+        } catch (error) {
+          this.dbg('附件引用索引暂不可用', error.message);
+          return new Set([...shared, ...extAssets]);
+        }
+      }
+      // Markdown 链接一般按去扩展名的主名登记，Wiki 可能带扩展名。
+      const candidates = new Map(extAssets.map((abs) => [abs,
+        [path.basename(abs), path.basename(abs, path.extname(abs))]]));
+      if (this.refIndexUsable()) {
+        for (const [abs, names] of candidates) {
+          const refs = new Set(names.flatMap((name) => this._refIndex.get(name) || []));
+          for (const ref of refs) {
             if (excluded.has(path.resolve(ref))) continue;
-            if (fs.existsSync(ref)) { shared.add(abs); break; }
+            const st = await fs.promises.stat(ref).catch(() => null);
+            if (st?.isFile()) { shared.add(abs); break; }
           }
         }
       } else {
-        // 轻量索引没有 links：递归扫（带上限），覆盖子目录里的引用
-        let mds = [];
-        try { mds = await listMarkdownFiles(this.externalMdDir(), true, 8); } catch (e) { mds = []; }
+        const mds = await listMarkdownFiles(this.externalMdDir(), true, 8);
         const LIMIT = 5000;
+        // 大库索引还没就绪时保留原附件，避免长时间等待或因扫描不全而断链。
+        if (mds.length > LIMIT) return new Set([...shared, ...extAssets]);
         let n = 0;
         for (const f of mds) {
+          if (!candidates.size) break;
           if (excluded.has(path.resolve(f))) continue;
           n += 1;
-          if (n > LIMIT) { this.dbg('共享附件检测：外部库过大，只扫前 ' + LIMIT + ' 篇'); break; }
           if (n % 200 === 0) await yieldToUI();
           let text = '';
           try { text = await fs.promises.readFile(f, 'utf8'); } catch (e) { continue; }
-          for (const [base, abs] of byBase) if (text.includes(base)) shared.add(abs);
+          for (const [abs, names] of candidates) {
+            if (!names.some((name) => text.includes(name) || text.includes(encodeURIComponent(name)))) continue;
+            shared.add(abs);
+            candidates.delete(abs);
+          }
         }
       }
     }
@@ -5714,10 +6728,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       vRoot, mdDestDir, assetDestDir,
       relAssetDir: relativeFromMd(mdDestDir, assetDestDir),
     };
-    // 多篇选中笔记共用一张图时只搬一次；被「本次不搬走」的笔记引用的附件保留原件
-    const assets = new Set();
-    for (const src of srcs) for (const a of this.assetPathsIn(src)) assets.add(a);
-    const keep = await this.sharedAssets(Array.from(assets), srcs);
     const notes = [];
     const ignored = rawCount - targets.length;
     if (ignored > 0) notes.push('已忽略 ' + ignored + ' 个非 Markdown 项（含文件夹）');
@@ -5725,11 +6735,10 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       notes.push((targets.length - srcs.length) + ' 个源文件不存在，已跳过');
     }
     if (srcs.length > 1) notes.push('本次共 ' + srcs.length + ' 篇笔记');
-    if (keep.size) notes.push(keep.size + ' 个附件还被别的笔记引用，已保留原件');
     return this.executeTransfer(srcs, 'out', {
       paths,
       moveSource: this.settings.contextMenuMoveSource,
-      keepAssetSources: keep,
+      protectSharedAssets: true,
       beforeRemove: async (plans) => {
         if (!vRoot) return false;
         let switched = false;
@@ -5758,18 +6767,15 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       return null;
     }
     this.flushOpenEditor(src, (v) => externalAbsFromFile(v.file, this.app) === src);
-    const assets = new Set(this.assetPathsIn(src));
-    const keep = await this.sharedAssets(Array.from(assets), [src]);
     return this.executeTransfer([src], 'out', {
       moveSource: this.settings.contextMenuMoveSource,
-      keepAssetSources: keep,
+      protectSharedAssets: true,
       beforeRemove: async (plans) => {
         const leaf = this.findLeafByFile((f) => externalAbsFromFile(f, this.app) === src);
         const dest = plans && plans[0] && plans[0].dest;
         if (!leaf || !dest) return false;
         return this.openExternalInLeaf(leaf, dest);
       },
-      note: keep.size ? keep.size + ' 个附件还被别的笔记引用，已保留原件' : '',
       allowOutsideCut: true,
     });
   }
@@ -5795,23 +6801,21 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       vRoot, mdDestDir, assetDestDir: af.dir,
       relAssetDir: relativeFromMd(mdDestDir, af.dir),
     };
-    const keep = await this.sharedAssets(this.assetPathsIn(src), [src]);
     return this.executeTransfer([src], 'in', {
       paths,
       moveSource: this.settings.contextMenuMoveSource,
-      keepAssetSources: keep,
+      protectSharedAssets: true,
       beforeRemove: async (plans) => {
         const leaf = this.findLeafByFile((f) => externalAbsFromFile(f, this.app) === src);
         const dest = plans && plans[0] && plans[0].dest;
-        if (!leaf || !dest) return false;
+        if (!leaf || !dest) return null;
         const rel = path.relative(vRoot, dest).split(path.sep).join('/');
-        return this.openImportedNote(rel, leaf);
+        return this.openImportedNote(rel, leaf, plans[0].importedFile);
       },
       note: (this.settings.contextMenuUseDefaultAttachmentFolder
         ? '附件使用库内默认附件文件夹：' + (af.raw ||
           '（未配置，回退 ' + (String(this.settings.vaultAssetFolder || 'assets').trim() || 'assets') + '）')
-        : '附件使用插件设置的子目录') +
-        (keep.size ? '\n' + keep.size + ' 个附件还被别的笔记引用，已保留原件' : ''),
+        : '附件使用插件设置的子目录'),
     });
   }
 
@@ -5824,6 +6828,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const list = Array.from(new Set(assets || [])).filter((a) => fs.existsSync(a));
     if (!list.length) return used;
     const rawExclude = Array.isArray(excludeMdAbs) ? excludeMdAbs : [excludeMdAbs];
+    if (this.settings.largeLibraryIndex) return this.sharedAssets(list, rawExclude.filter(Boolean));
     const excluded = new Set(rawExclude.filter(Boolean).map((p) => path.resolve(p)));
     const wanted = new Set(list.map((a) => path.resolve(a)));
     // 索引里有 links 时直接反查，避免删除一篇就把 20 万篇全读一遍。
@@ -6160,8 +7165,25 @@ class ExternalFilesModal extends obsidian.Modal {
   }
 
   async load() {
+    if (this.plugin._largeIndex) {
+      this.index = this.plugin._largeIndex;
+      await this.loadIndexPage(0);
+      return;
+    }
     this.files = await this.plugin.listExternalEntries();
     this.render();
+  }
+
+  async loadIndexPage(offset) {
+    const id = this.searchId = (this.searchId || 0) + 1;
+    try {
+      const page = await this.index.request('search', this.query, true, offset, 80);
+      if (id !== this.searchId || this.stage !== 'list') return;
+      this.files = page.rows;
+      this.pageOffset = offset;
+      this.pageNext = page.next;
+      this.renderList();
+    } catch (e) { if (id === this.searchId) this.plugin.reportError(e); }
   }
 
   render() {
@@ -6181,11 +7203,18 @@ class ExternalFilesModal extends obsidian.Modal {
     });
     const searchWrap = head.createDiv({ cls: 'ev-files-search' });
     const search = searchWrap.createEl('input', {
-      type: 'search', placeholder: tr('搜索文件名、路径、别名或拼音首字母…'),
+      type: 'search', placeholder: this.plugin._largeIndex ? '搜索标题、路径、别名或正文…' :
+        tr('搜索文件名、路径、别名或拼音首字母…'),
     });
     search.value = this.query || '';
     search.addEventListener('input', () => {
       this.query = search.value;
+      if (this.index) {
+        this.searchId++;
+        clearTimeout(this.searchTimer);
+        this.searchTimer = window.setTimeout(() => this.loadIndexPage(0), 150);
+        return;
+      }
       this.plugin.ensureExternalContents(this.files)
         .then(() => this.renderList())
         .catch(() => this.renderList());
@@ -6197,7 +7226,7 @@ class ExternalFilesModal extends obsidian.Modal {
         ? '双击一行直接打开；也可以搜索文件名或路径。'
         : (picking
           ? '勾选一个或多个文件，点「插入」在光标处生成相对链接（../External Vault/…）；换电脑只要目录结构一致即可继续用。'
-          : '目录：' + this.plugin.externalMdDir() + '　共 ' + this.files.length + ' 篇'),
+          : '目录：' + this.plugin.externalMdDir() + (this.plugin._largeIndex ? '' : '　共 ' + this.files.length + ' 篇')),
     });
 
     if (!opening) {
@@ -6210,7 +7239,7 @@ class ExternalFilesModal extends obsidian.Modal {
       else rows.forEach((f) => this.selected.delete(f.abs));
       this.renderList();
     });
-    all.createSpan({ text: '全选' });
+    all.createSpan({ text: this.plugin._largeIndex ? '全选本页' : '全选' });
     this.countEl = toolbar.createSpan({ cls: 'ev-files-count', text: '已选 ' + this.selected.size + ' 篇' });
     }
 
@@ -6243,6 +7272,7 @@ class ExternalFilesModal extends obsidian.Modal {
 
   /** 当前搜索词过滤后的文件（按名称或相对路径，忽略大小写） */
   filtered() {
+    if (this.index) return this.files;
     return searchExternalEntries(this.files, this.query, this.plugin._contentCache);
   }
 
@@ -6302,6 +7332,13 @@ class ExternalFilesModal extends obsidian.Modal {
           this.openPicked(f);
         });
       }
+    }
+    if (this.index && (this.pageOffset || this.pageNext != null)) {
+      const pager = this.listEl.createDiv({ cls: 'ev-buttons' });
+      if (this.pageOffset) pager.createEl('button', { text: '上一页' })
+        .addEventListener('click', () => this.loadIndexPage(Math.max(0, this.pageOffset - 80)));
+      if (this.pageNext != null) pager.createEl('button', { text: '下一页' })
+        .addEventListener('click', () => this.loadIndexPage(this.pageNext));
     }
     this.updateFooter();
   }
@@ -6385,7 +7422,12 @@ class ExternalFilesModal extends obsidian.Modal {
     el.addEventListener('keydown', (e) => { if (e.key === 'Escape') this.close(); });
   }
 
-  onClose() { this.contentEl.empty(); }
+  onClose() {
+    this.searchId++;
+    clearTimeout(this.searchTimer);
+    this.listEl = null;
+    this.contentEl.empty();
+  }
 }
 
 class TransferConfirmModal extends obsidian.Modal {
@@ -6514,6 +7556,17 @@ class ExternalFileImageSettingTab extends obsidian.PluginSettingTab {
     };
 
     el.createEl('h2', { text: tr('库外文件图片 / 新建') });
+
+    new obsidian.Setting(el)
+      .setName(tr('外库磁盘索引', 'On-disk external vault index'))
+      .setDesc(tr('适合大型外库。开启后支持正文搜索、分页浏览和按需快速切换。',
+        'Enables full-text search, paged browsing and on-demand quick switching for large vaults.'))
+      .addToggle((toggle) => toggle.setValue(!!this.plugin.settings.largeLibraryIndex).onChange(async (value) => {
+        await save('largeLibraryIndex', value);
+        this.plugin.startLargeIndex();
+        this.plugin.startExternalWatcher();
+        this.plugin.refreshExternalPanels();
+      }));
 
     new obsidian.Setting(el)
       .setName(tr('语言'))
@@ -6912,11 +7965,12 @@ class ExternalFileImageSettingTab extends obsidian.PluginSettingTab {
 }
 
 /** 简单的单行文本输入弹窗（新建文件夹用） */
-class CombinedSwitcherModal extends obsidian.FuzzySuggestModal {
-  constructor(app, plugin, items) {
+class CombinedSwitcherModal extends obsidian.SuggestModal {
+  constructor(app, plugin, items, index) {
     super(app);
     this.plugin = plugin;
     this.items = items || [];
+    this.index = index;
     this.limit = 40;
     this.emptyStateText = '没有匹配的笔记（Shift+Enter 新建）';
     try { this.setPlaceholder('搜索库内 / 库外笔记…'); } catch (e) { /* noop */ }
@@ -6972,27 +8026,30 @@ class CombinedSwitcherModal extends obsidian.FuzzySuggestModal {
     const mode = mod ? (alt ? 'split' : 'tab') : 'current';
     this.plugin.openSwitcherItem(item, mode);
   }
-  getSuggestions(query) {
+  async getSuggestions(query) {
     try {
-      // FuzzySuggestModal 的约定是 [{ match, item }]：基类在回车 / 点击时
-      // 会执行 onChooseItem(t.item)。直接返回原始对象会让 t.item 为 undefined，
-      // 表现为「能搜到、但按回车或点击没反应」。
-      const list = this.plugin.filterSwitcherItems(this.items, query, this.limit);
-      const out = list.map((item) => ({ match: null, item }));
+      let out = this.plugin.filterSwitcherItems(this.items, query, this.limit);
       const q = String(query || '').trim();
+      if (this.index) {
+        try {
+          const { rows } = await this.index.request('search', q, false, 0, this.limit);
+          const external = rows.map((row) => ({
+            kind: 'external', name: row.name, path: row.rel, abs: row.abs, mtime: row.mtime,
+          }));
+          if (!q) out = out.concat(external).sort((a, b) => b.mtime - a.mtime);
+          else if (external.length) out = out.slice(0, Math.min(out.length, this.limit / 2)).concat(external);
+          out = out.slice(0, this.limit);
+        } catch (error) { this.plugin.dbg('快速切换查询外库失败', error.message); }
+      }
       if (!out.length && q) {
-        // 与原生一致：没有匹配时给一行「按下回车以创建」
-        out.push({
-          match: null,
-          item: { kind: 'create', name: '创建「' + q + '」', path: '按下回车新建', query: q },
-        });
+        out.push({ kind: 'create', name: '创建「' + q + '」', path: '按下回车新建', query: q });
       }
       return out;
     } catch (e) { return []; }
   }
   renderSuggestion(match, el) {
     try {
-      const item = match && match.item ? match.item : match;
+      const item = match;
       if (!item) return;
       el.addClass('ev-switcher-item');
       if (item.kind === 'create') el.addClass('is-create');
@@ -7159,6 +8216,9 @@ class ExternalVaultView extends obsidian.ItemView {
     super(leaf);
     this.plugin = plugin;
     this.files = [];
+    this.visibleRows = new Map();
+    this.openIndexFolders = new Set();
+    this.indexRenderId = 0;
     this.query = '';
     this.listEl = null;
     this.sortMode = 'mtime-desc';
@@ -7178,19 +8238,17 @@ class ExternalVaultView extends obsidian.ItemView {
       try { this.buildHeaderActions(); } catch (e) { /* noop */ }
     }, 80);
     // 本次会话首次打开面板：全量校准一次，补上 Obsidian 关闭期间的增删改
-    if (!this.plugin._bootScanDone) {
+    if (!this.plugin._largeIndex && !this.plugin._bootScanDone) {
       this.plugin._bootScanDone = true;
       this.plugin.markIndexStale();
     }
-    this.registerEvent(this.app.workspace.on('file-open', () => {
-      const now = Date.now();
-      if (now - (this._lastRefresh || 0) < 1500) return;
-      this._lastRefresh = now;
-      this.refresh().catch(() => {});
-    }));
+    this.registerEvent(this.app.workspace.on('file-open', () => this.updateActiveRow()));
     this.registerInterval(window.setInterval(() => {
-      this.refresh().catch(() => {});
+      if (!this.plugin._largeIndex) this.refresh().catch(() => {});
     }, 30000));
+    this.registerInterval(window.setInterval(() => {
+      if (this.plugin._largeIndex) this.refreshIndexStatus().catch(() => {});
+    }, 1400));
   }
 
   /**
@@ -7383,10 +8441,9 @@ class ExternalVaultView extends obsidian.ItemView {
 
 
     const onDragOver = (e) => {
-      if (e.__evTabOver) return false;
+      if (e.__evTabOver || !hasDrag(e)) return false;
       lastOver = Date.now();
       e.__evTabOver = true;
-      if (!hasDrag(e)) return false;
       const group = groupOf(e);
       if (!group) {
         const t2 = elOf(e);
@@ -7398,6 +8455,9 @@ class ExternalVaultView extends obsidian.ItemView {
         if (inEditor) {
           e.preventDefault();
           if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        } else if (isVaultExplorerDropTarget(t2)) {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
         }
         const now = Date.now();
         if (now - lastPaint >= PAINT_MS) {
@@ -7478,6 +8538,7 @@ class ExternalVaultView extends obsidian.ItemView {
     };
 
     const onDragEnd = () => {
+      lastOver = 0;
       hideBar();
       hideTip();
       hideChip();
@@ -7552,6 +8613,11 @@ class ExternalVaultView extends obsidian.ItemView {
     addIcon('lucide-file-plus', tr('新建笔记'), () => this.plugin.guard(() => this.plugin.openNewNoteModal()));
     addIcon('lucide-arrow-down-up', tr('排序'), (e) => this.showSortMenu(e));
     addIcon('lucide-chevrons-up-down', tr('折叠 / 展开'), () => {
+      if (this.plugin._largeIndex) {
+        this.openIndexFolders.clear();
+        this.refresh().catch(() => {});
+        return;
+      }
       this.collapseAll = !this.collapseAll;
       this.renderList();
     });
@@ -7565,6 +8631,9 @@ class ExternalVaultView extends obsidian.ItemView {
     try { if (this._watcher) this._watcher.close(); } catch (e) { /* noop */ }
     try { window.clearTimeout(this._watchTimer); } catch (e) { /* noop */ }
     this.contentEl.empty();
+    this.listEl = null;
+    this.indexRenderId++;
+    this.visibleRows.clear();
   }
 
   async refresh() {
@@ -7573,6 +8642,19 @@ class ExternalVaultView extends obsidian.ItemView {
       this._refreshPending = true;
       return;
     }
+    if (this.plugin._largeIndex) {
+      const index = this.plugin._largeIndex;
+      if (this.viewIndex !== index) {
+        this.viewIndex = index;
+        this.openIndexFolders.clear();
+        this.indexStatus = null;
+        this.files = [];
+      }
+      await this.renderIndexPage(index);
+      return;
+    }
+    this.indexRenderId++;
+    this.viewIndex = null;
     try { this.files = await this.plugin.listExternalEntries(); }
     catch (e) { this.files = []; }
     this.renderList();
@@ -7587,8 +8669,9 @@ class ExternalVaultView extends obsidian.ItemView {
       type: 'search', placeholder: tr('搜索'),
     });
     const countEl = head.createEl('span', { cls: 'ev-panel-count', text: '' });
-    this.plugin.countVaultMd().then((n) => {
-      if (n >= 0 && countEl.isConnected) countEl.setText(n + tr(' 篇'));
+    this.countEl = countEl;
+    if (!this.plugin._largeIndex) this.plugin.countVaultMd().then((n) => {
+      if (n >= 0 && countEl.isConnected && !this.plugin._largeIndex) countEl.setText(n + tr(' 篇'));
     }).catch(() => {});
     search.value = this.query;
     let searchTimer = 0;
@@ -7597,6 +8680,7 @@ class ExternalVaultView extends obsidian.ItemView {
       if (searchTimer) window.clearTimeout(searchTimer);
       searchTimer = window.setTimeout(() => {
         searchTimer = 0;
+        if (this.plugin._largeIndex) { this.refresh().catch(() => {}); return; }
         // 超大库只按文件名/路径/别名过滤，不逐篇读正文
         if (this.files.length > 3000) { this.renderList(); return; }
         this.plugin.ensureExternalContents(this.files)
@@ -7617,6 +8701,7 @@ class ExternalVaultView extends obsidian.ItemView {
         this._draggingVaultPath = el ? (el.getAttribute('data-path') || '') : '';
       } catch (err) { this._draggingVaultPath = ''; }
     }, true);
+    this.registerDomEvent(document, 'dragend', () => { this._draggingVaultPath = ''; }, true);
     this.registerDomEvent(this.listEl, 'dragover', (e) => {
       if (e.dataTransfer) e.preventDefault();
     });
@@ -7674,9 +8759,124 @@ class ExternalVaultView extends obsidian.ItemView {
     }, true);
   }
 
+  async refreshIndexStatus() {
+    const index = this.plugin._largeIndex;
+    if (!index || !this.listEl) return;
+    const status = await index.request('status');
+    if (index !== this.plugin._largeIndex || !this.listEl) return;
+    const previous = this.indexStatus;
+    this.setIndexStatus(status);
+    // 避免索引每提交一批就重置当前页。完成、首次出现数据或固定间隔才更新。
+    if (!previous || previous.building !== status.building || (!previous.count && status.count) ||
+      (status.building && Date.now() - (this.lastIndexRender || 0) > 8000)) {
+      await this.refresh();
+    }
+  }
+
+  setIndexStatus(status) {
+    this.indexStatus = status;
+    this.countEl?.setText(status.building ? '已索引 ' + status.count.toLocaleString() + ' 篇' :
+      status.count.toLocaleString() + tr(' 篇'));
+    if (status.errors) this.countEl?.setAttribute('aria-label',
+      '有 ' + status.errors + ' 个路径等待重新校准。引用判断未覆盖时会保留原附件。');
+    else this.countEl?.removeAttribute('aria-label');
+  }
+
+  async renderIndexPage(index) {
+    const id = ++this.indexRenderId;
+    const query = this.query.trim();
+    const current = () => this.listEl && id === this.indexRenderId && index === this.plugin._largeIndex &&
+      query === this.query.trim();
+    try {
+      const [status, page] = await Promise.all([
+        index.request('status'), query ? index.request('search', query, true, 0, 60) :
+          index.request('page', 'n:', this.sortMode, 0, 60),
+      ]);
+      if (!current()) return;
+      this.setIndexStatus(status);
+      if (this.plugin._dragAbs) { this._refreshPending = true; return; }
+      this.lastIndexRender = Date.now();
+      this.listEl.empty();
+      this.visibleRows.clear();
+      this.updateActiveRow();
+      if (!page.rows.length) this.listEl.createDiv({ cls: 'ev-panel-empty', text: status.building
+        ? '正在建立外库索引…' : tr(query ? '没有匹配的文件' : '还没有库外文件') });
+      this.renderIndexRows(index, this.listEl, query ? null : 'n:', query, page, current);
+    } catch (error) {
+      if (!current() || this.plugin._dragAbs) return;
+      this.listEl.empty();
+      this.visibleRows.clear();
+      this.listEl.createDiv({ cls: 'ev-panel-empty', text: '外库索引不可用。' + error.message });
+    }
+  }
+
+  renderIndexRows(index, container, parent, query, page, current) {
+    for (const row of page.rows) {
+      if (row.kind !== 'dir') {
+        this.renderFileRow(row, container);
+        continue;
+      }
+      const folder = container.createDiv({ cls: 'tree-item nav-folder' });
+      const title = folder.createDiv({ cls: 'tree-item-self nav-folder-title' });
+      const icon = title.createDiv({ cls: 'tree-item-icon collapse-icon nav-folder-collapse-indicator' });
+      title.createDiv({ cls: 'tree-item-inner nav-folder-title-content', text: row.name });
+      const children = folder.createDiv({ cls: 'tree-item-children nav-folder-children' });
+      const show = async (open) => {
+        title.classList.toggle('is-collapsed', !open);
+        children.hidden = !open;
+        if (obsidian.setIcon) obsidian.setIcon(icon, open ? 'chevron-down' : 'chevron-right');
+        if (!open) {
+          for (const child of children.querySelectorAll('[data-ev-abs]')) {
+            const abs = child.getAttribute('data-ev-abs');
+            if (this.visibleRows.get(abs)?.title === child) this.visibleRows.delete(abs);
+          }
+          children.empty();
+          return;
+        }
+        const next = await index.request('page', row.key, this.sortMode, 0, 60);
+        if (!current() || !children.isConnected || children.hidden || this.plugin._dragAbs || children.childElementCount) return;
+        this.renderIndexRows(index, children, row.key, '', next, current);
+      };
+      const tryShow = (open) => show(open).catch((e) => this.plugin.dbg('读取外库目录失败', e.message));
+      title.addEventListener('click', () => {
+        const open = !this.openIndexFolders.has(row.key);
+        if (open) this.openIndexFolders.add(row.key);
+        else this.openIndexFolders.delete(row.key);
+        tryShow(open);
+      });
+      tryShow(this.openIndexFolders.has(row.key));
+    }
+    if (page.next == null) return;
+    const button = container.createEl('button', { cls: 'ev-more', text: '下一页' });
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        const next = parent == null ? await index.request('search', query, true, page.next, 60) :
+          await index.request('page', parent, this.sortMode, page.next, 60);
+        if (!current() || !button.isConnected || this.plugin._dragAbs) return;
+        for (const child of container.querySelectorAll('[data-ev-abs]')) {
+          const abs = child.getAttribute('data-ev-abs');
+          if (this.visibleRows.get(abs)?.title === child) this.visibleRows.delete(abs);
+        }
+        container.empty();
+        const previous = container.createEl('button', { cls: 'ev-more', text: '返回第一页' });
+        previous.addEventListener('click', () => this.refresh().catch(() => {}));
+        this.renderIndexRows(index, container, parent, query, next, current);
+      } catch (e) { this.plugin.dbg('读取下一页失败', e.message); }
+      finally { button.disabled = false; }
+    });
+  }
+
   renderList() {
     if (!this.listEl) return;
+    // 异步刷新或搜索可能在 dragstart 之前发起，必须在替换节点前再检查一次。
+    if (this.plugin._dragAbs) {
+      this._refreshPending = true;
+      return;
+    }
     this.listEl.empty();
+    this.visibleRows.clear();
+    this.updateActiveRow();
     const q = String(this.query || '').trim().toLowerCase();
     const rows = searchExternalEntries(this.files, q, this.plugin._contentCache);
     if (!rows.length) {
@@ -7686,13 +8886,25 @@ class ExternalVaultView extends obsidian.ItemView {
       });
       return;
     }
-    this.activeAbs = '';
-    try {
-      const ctx = this.plugin.activeExternalContext();
-      if (ctx && ctx.file) this.activeAbs = path.resolve(ctx.file);
-    } catch (e) { /* noop */ }
     this.expandAll = !!q || !this.collapseAll; // 搜索时自动展开；「折叠全部」时收起
     this.renderNode(this.buildTree(rows), 0, this.listEl);
+  }
+
+  updateActiveRow() {
+    const ctx = this.plugin.activeExternalContext();
+    const next = ctx?.file ? path.resolve(ctx.file) : '';
+    if (next === this.activeAbs) return;
+    const old = this.visibleRows.get(this.activeAbs);
+    const row = this.visibleRows.get(next);
+    if (old) {
+      old.title.classList.remove('ev-active');
+      old.bullet.setText('');
+    }
+    if (row) {
+      row.title.classList.add('ev-active');
+      row.bullet.setText('•');
+    }
+    this.activeAbs = next;
   }
 
   /** 按相对路径建目录树 */
@@ -7758,85 +8970,74 @@ class ExternalVaultView extends obsidian.ItemView {
       });
       files.length = PAGE;
     }
-    for (const f of files) {
-      const active = this.activeAbs && path.resolve(f.abs) === this.activeAbs;
-      const fileEl = container.createDiv({ cls: 'tree-item nav-file' });
-      const title = fileEl.createDiv({
-        cls: 'tree-item-self nav-file-title' + (active ? ' ev-active' : ''),
-      });
-      title.createDiv({ cls: 'ev-panel-bullet', text: active ? '•' : '' });
-      const content = title.createDiv({
-        cls: 'tree-item-inner nav-file-title-content',
-        text: path.basename(f.abs, path.extname(f.abs)),
-      });
-      const tip = [];
-      if (f.mtime) tip.push(tr('最后修改于') + ' ' + fmtDateTime(f.mtime));
-      if (f.ctime) tip.push(tr('创建于') + ' ' + fmtDateTime(f.ctime));
-      if (tip.length) {
-        title.setAttribute('aria-label', tip.join('\n'));
-        title.setAttribute('data-tooltip-position', 'right');
-      } else {
-        content.title = f.rel;
-      }
-      // 拖到编辑器：插入指向该文件的相对链接（图片用 ![](...)）
-      title.setAttribute('draggable', 'true');
-      title.addEventListener('dragstart', (e) => {
-        try {
-          if (!e.dataTransfer) return;
-          // 没有活动 Markdown 时也要能拖（拖到标签页打开）；此时 text/plain 用绝对路径
-          const active = this.app.workspace.getActiveFile();
-          const vRoot = vaultRoot(this.app);
-          const fromAbs = active
-            ? (externalAbsFromFile(active, this.app) ||
-              (vRoot && active.path ? path.resolve(vRoot, active.path) : null))
-            : null;
-          // 优先用 Obsidian 原生拖拽：这样标签页/分屏/编辑器的行为与库内笔记完全一致
-          const unix = String(f.abs).split(path.sep).join('/');
-          let tf = null;
-          try {
-            const v = this.plugin.app.vault;
-            tf = v.getFileByPath('file:' + unix) || v.getAbstractFileByPath('file:' + unix) || null;
-          } catch (err) { tf = null; }
-          const dm = this.plugin.app.dragManager;
-          // 只发自定义类型：一旦提供 text/plain，Obsidian 的标签页处理就会拿它去开文件，
-          // 生成一个打不开的标签页（实测 dragManager 还会把我们的数据整体冲掉）
-          e.dataTransfer.setData('application/x-external-vault', f.abs);
-          e.dataTransfer.effectAllowed = 'copyMove';
-          // 记下拖动对象，dragover 阶段拿不到 getData，提示卡要用它显示文件名
-          this.plugin._dragAbs = f.abs;
-          this.plugin._dragLabel = path.basename(f.abs, path.extname(f.abs));
-          // 拖动图像用透明占位：文件名已经在暗色提示卡里显示了，再画一个就是重复。
-          // 元素必须常驻到拖动结束之后（提前移除会让拖拽会话异常）。
-          try {
-            let img = this.plugin._dragImageEl;
-            if (!img || !img.isConnected) {
-              img = document.createElement('div');
-              img.style.position = 'fixed';
-              img.style.left = '-9999px';
-              img.style.top = '-9999px';
-              img.style.width = '2px';
-              img.style.height = '2px';
-              img.style.opacity = '0';
-              document.body.appendChild(img);
-              this.plugin._dragImageEl = img;
-            }
-            e.dataTransfer.setDragImage(img, 0, 0);
-          } catch (err) { /* noop */ }
-          try { console.log(LOG, 'dragstart：自定义拖拽'); } catch (e2) { /* noop */ }
-          title.classList.add('is-dragging');
-        } catch (err) { /* noop */ }
-      });
-      title.addEventListener('dragend', () => title.classList.remove('is-dragging'));
-      title.addEventListener('click', () => {
-        this.plugin.guard(() => (f.kind === 'md'
-          ? this.plugin.openExternalMd(f.abs)
-          : this.plugin.openExternalAny(f.abs)));
-      });
-      title.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        this.showRowMenu(e, f);
-      });
+    for (const f of files) this.renderFileRow(f, container);
+  }
+
+  renderFileRow(f, container) {
+    const abs = path.resolve(f.abs);
+    const active = abs === this.activeAbs;
+    const fileEl = container.createDiv({ cls: 'tree-item nav-file' });
+    const title = fileEl.createDiv({
+      cls: 'tree-item-self nav-file-title' + (active ? ' ev-active' : ''),
+    });
+    const bullet = title.createDiv({ cls: 'ev-panel-bullet', text: active ? '•' : '' });
+    this.visibleRows.set(abs, { title, bullet });
+    title.setAttribute('data-ev-abs', abs);
+    const content = title.createDiv({
+      cls: 'tree-item-inner nav-file-title-content',
+      text: f.name || path.basename(f.abs, path.extname(f.abs)),
+    });
+    const tip = [];
+    if (f.mtime) tip.push(tr('最后修改于') + ' ' + fmtDateTime(f.mtime));
+    if (f.ctime) tip.push(tr('创建于') + ' ' + fmtDateTime(f.ctime));
+    if (tip.length) {
+      title.setAttribute('aria-label', tip.join('\n'));
+      title.setAttribute('data-tooltip-position', 'right');
+    } else {
+      content.title = f.rel;
     }
+    // 拖到编辑器：插入指向该文件的相对链接（图片用 ![](...)）
+    title.setAttribute('draggable', 'true');
+    title.addEventListener('dragstart', (e) => {
+      try {
+        if (!e.dataTransfer) return;
+        // 只发自定义类型：一旦提供 text/plain，Obsidian 的标签页处理就会拿它去开文件，
+        // 生成一个打不开的标签页（实测 dragManager 还会把我们的数据整体冲掉）
+        e.dataTransfer.setData('application/x-external-vault', f.abs);
+        e.dataTransfer.effectAllowed = 'copyMove';
+        // 记下拖动对象，dragover 阶段拿不到 getData，提示卡要用它显示文件名
+        this.plugin._dragAbs = f.abs;
+        this.plugin._dragLabel = path.basename(f.abs, path.extname(f.abs));
+        // 拖动图像用透明占位：文件名已经在暗色提示卡里显示了，再画一个就是重复。
+        // 元素必须常驻到拖动结束之后（提前移除会让拖拽会话异常）。
+        try {
+          let img = this.plugin._dragImageEl;
+          if (!img || !img.isConnected) {
+            img = document.createElement('div');
+            img.style.position = 'fixed';
+            img.style.left = '-9999px';
+            img.style.top = '-9999px';
+            img.style.width = '2px';
+            img.style.height = '2px';
+            img.style.opacity = '0';
+            document.body.appendChild(img);
+            this.plugin._dragImageEl = img;
+          }
+          e.dataTransfer.setDragImage(img, 0, 0);
+        } catch (err) { /* noop */ }
+        title.classList.add('is-dragging');
+      } catch (err) { /* noop */ }
+    });
+    title.addEventListener('dragend', () => title.classList.remove('is-dragging'));
+    title.addEventListener('click', () => {
+      this.plugin.guard(() => (f.kind === 'md'
+        ? this.plugin.openExternalMd(f.abs)
+        : this.plugin.openExternalAny(f.abs)));
+    });
+    title.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      this.showRowMenu(e, f);
+    });
   }
 
   showRowMenu(evt, f) {
@@ -7870,7 +9071,11 @@ class ExternalVaultView extends obsidian.ItemView {
     const add = (title, mode) => menu.addItem((i) => i
       .setTitle(title)
       .setChecked(this.sortMode === mode)
-      .onClick(() => { this.sortMode = mode; this.renderList(); }));
+      .onClick(() => {
+        this.sortMode = mode;
+        if (this.plugin._largeIndex) this.refresh().catch(() => {});
+        else this.renderList();
+      }));
     add(tr('文件名 (A-Z)'), 'name-asc');
     add(tr('文件名 (Z-A)'), 'name-desc');
     menu.addSeparator();
