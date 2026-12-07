@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * external-vault  v1.12.22
+ * external-vault  v1.12.23
  *
  * 用途：Obsidian 1.14+ 编辑「仓库外的 Markdown 文件」时：
  *   1) 命令「新建库外 Markdown 文件」→ 在「库外 MD 目录」里创建 .md 并尝试打开
@@ -1484,9 +1484,21 @@ function createLargeIndexSupport(require) {
   const { spawn } = require('node:child_process');
 
   const BATCH = 32;
+  const STARTUP_BUDGET_MS = 12000;
+  const SQLITE_STORAGE_ERRORS = new Set([3, 8, 10, 11, 13, 14, 26]);
   const ROOT = 'n:';
   const ASSETS = 'a:';
   const MD = /\.(md|markdown)$/i;
+
+  function isUnusableDatabase(error) {
+    // SQLite 扩展错误码的低 8 位是主错误码。忙锁和普通查询错误仍可重试。
+    return error?.code === 'ERR_SQLITE_ERROR' && SQLITE_STORAGE_ERRORS.has(error.errcode & 0xff);
+  }
+
+  function isRuntimeIssue(error) {
+    return /(?:node:sqlite|no such module:\s*fts5|(?:unrecognized|unknown) option:\s*contentless_delete)/i
+      .test(error?.message || '');
+  }
 
   function normalize(text) {
     return String(text || '').normalize('NFKC').toLowerCase();
@@ -1574,7 +1586,8 @@ function createLargeIndexSupport(require) {
   }
 
   class Catalog {
-    constructor({ root, assets, dbFile }) {
+    constructor({ root, assets, dbFile }, onStorageFailure) {
+      this.onStorageFailure = onStorageFailure;
       const { DatabaseSync } = require('node:sqlite');
       this.root = path.resolve(root);
       this.assets = assets && !inside(this.root, path.resolve(assets)) ? path.resolve(assets) : '';
@@ -1809,7 +1822,10 @@ function createLargeIndexSupport(require) {
             }
           }
           if (keys.length) await this.enqueue(() => this.batch(keys, true));
-        } catch { inaccessible = true; }
+        } catch (error) {
+          if (isUnusableDatabase(error)) throw error;
+          inaccessible = true;
+        }
       }
       if (!inaccessible) {
         // 每批只处理当前目录受影响的条目。消失的子目录再进入扫描队列。
@@ -1869,6 +1885,7 @@ function createLargeIndexSupport(require) {
       this.scanning = work().catch((error) => {
         this.errors++;
         this.problem = error.message;
+        if (isUnusableDatabase(error)) this.onStorageFailure(error);
       }).finally(() => { this.scanning = null; });
       return this.status();
     }
@@ -1982,11 +1999,12 @@ function createLargeIndexSupport(require) {
 
   function serve(options, on, send) {
     let catalog;
+    const storageFailure = (error) => send({ fatal: error.message, storage: true });
     try {
-      catalog = new Catalog(options);
+      catalog = new Catalog(options, storageFailure);
       if (!options.manual) catalog.reconcile();
     } catch (error) {
-      send({ fatal: error.message });
+      send({ fatal: error.message, storage: isUnusableDatabase(error) });
       return;
     }
     send({ ready: true });
@@ -2007,7 +2025,8 @@ function createLargeIndexSupport(require) {
         }
         send({ id, value });
       } catch (error) {
-        send({ id, error: error.message });
+        if (isUnusableDatabase(error)) storageFailure(error);
+        else send({ id, error: error.message });
       }
     });
   }
@@ -2019,52 +2038,93 @@ function createLargeIndexSupport(require) {
     let closed = false;
     let failure = null;
     const pending = new Map();
+    const startupDeadline = Date.now() + STARTUP_BUDGET_MS;
+    const end = (connection) => {
+      connection?.terminate?.();
+      connection?.kill?.();
+    };
     function fail(error) {
+      if (failure) return;
       failure = error;
       for (const { reject } of pending.values()) reject(error);
-      pending.clear();
+      end(transport);
       if (!closed) onError?.(error);
     }
-    const connect = (fallback) => new Promise((resolve, reject) => {
+    const connect = (executable) => new Promise((resolve, reject) => {
       if (closed) { reject(new Error('Index closed')); return; }
-      const executable = fallback && [process.env.EXTERNAL_VAULT_NODE, '/opt/homebrew/bin/node', '/usr/local/bin/node']
-        .find((file) => file && fs.existsSync(file));
-      if (fallback && !executable) {
-        reject(new Error('找不到支持 SQLite FTS5 的 Node.js'));
-        return;
-      }
+      const remaining = startupDeadline - Date.now();
+      if (remaining <= 0) { reject(new Error('SQLite index startup timed out')); return; }
       try {
-        transport = fallback
+        transport = executable
           ? spawn(executable, ['--no-warnings', '-e', bootstrap, '--', '--external-vault-index', JSON.stringify(options)],
-            { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+            { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true })
           : new Worker(bootstrap, { eval: true, workerData: { externalVaultIndex: options } });
       } catch (error) { reject(error); return; }
       const current = transport;
       let connected = false;
+      let stopped = false;
       const stop = (error) => {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(startupTimer);
         if (!connected) reject(error);
-        else if (transport === current) fail(error);
+        else if (transport === current && !closed) fail(error);
       };
+      const startupTimer = setTimeout(() => {
+        stop(new Error('SQLite index startup timed out'));
+        end(current);
+      }, Math.min(4000, remaining));
       current.on('message', (message) => {
+        if (stopped || closed) return;
         if (message.fatal) {
-          current.terminate?.();
-          current.kill?.();
-          stop(new Error(message.fatal));
+          const error = Object.assign(new Error(message.fatal), { storage: message.storage });
+          stop(error);
+          if (!connected) end(current);
         } else if (message.ready) {
+          clearTimeout(startupTimer);
           connected = true;
           resolve();
         } else {
           const handlers = pending.get(message.id);
           if (!handlers) return;
-          pending.delete(message.id);
           if (message.error) handlers.reject(new Error(message.error));
           else handlers.resolve(message.value);
         }
       });
       current.on('error', stop);
+      current.on('disconnect', () => stop(new Error('索引进程连接已断开')));
       current.on('exit', () => stop(new Error('索引进程已退出')));
     });
-    const ready = connect(false).catch(() => connect(true));
+    const ready = (async () => {
+      let initialError;
+      let runtimeError;
+      try { await connect(); return; } catch (error) {
+        if (error.storage) throw error;
+        initialError = error;
+        if (isRuntimeIssue(error)) runtimeError = error;
+      }
+      const windows = process.platform === 'win32';
+      const nodeName = windows ? 'node.exe' : 'node';
+      const commonDirs = windows
+        ? [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean).map((dir) => path.join(dir, 'nodejs'))
+        : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'];
+      const dirs = [...(process.env.PATH || process.env.Path || '').split(path.delimiter), ...commonDirs];
+      const candidates = new Set([process.env.EXTERNAL_VAULT_NODE,
+        ...dirs.filter((dir) => path.isAbsolute(dir)).map((dir) => path.join(dir, nodeName))]);
+      for (const candidate of candidates) {
+        if (closed || Date.now() >= startupDeadline) break;
+        if (!candidate || !path.isAbsolute(candidate) || !fs.existsSync(candidate)) continue;
+        try {
+          await connect(candidate);
+          return;
+        } catch (error) {
+          if (error.storage) throw error;
+          initialError = error;
+          if (isRuntimeIssue(error)) runtimeError = error;
+        }
+      }
+      throw runtimeError || initialError;
+    })();
     ready.catch(fail);
     return {
       root: options.root,
@@ -2074,23 +2134,27 @@ function createLargeIndexSupport(require) {
         if (failure) throw failure;
         return new Promise((resolve, reject) => {
           const id = ++sequence;
-          pending.set(id, { resolve, reject });
+          const timeout = setTimeout(() => fail(new Error('SQLite index stopped responding: ' + method)),
+            method === 'update' ? 90000 : 30000);
+          const finish = (callback) => (value) => {
+            clearTimeout(timeout);
+            pending.delete(id);
+            callback(value);
+          };
+          const handlers = { resolve: finish(resolve), reject: finish(reject) };
+          pending.set(id, handlers);
           try {
             const message = { id, method, args };
             if (transport.postMessage) transport.postMessage(message);
             else transport.send(message, (error) => {
-              if (!error) return;
-              pending.delete(id);
-              reject(error);
+              if (error && pending.has(id)) fail(error);
             });
-          } catch (error) { pending.delete(id); reject(error); }
+          } catch (error) { handlers.reject(error); }
         });
       },
       close() {
         closed = true;
         fail(new Error('Index closed'));
-        transport?.terminate?.();
-        transport?.kill?.();
       },
     };
   }
@@ -2103,7 +2167,31 @@ function createLargeIndexSupport(require) {
     }
   }
 
-  return { openIndex, refKey, localTarget, runWorker };
+  return { openIndex, refKey, localTarget, runWorker, isRuntimeIssue };
+}
+
+class LargeIndexRuntimeHelpModal extends obsidian.Modal {
+  onOpen() {
+    this.titleEl.setText(tr('当前设备暂时无法使用外库磁盘索引', 'On-disk external vault index is unavailable'));
+    const el = this.contentEl;
+    el.createEl('p', { text: tr(
+      '当前运行环境缺少磁盘索引所需的 SQLite 支持。插件已自动切到分片索引，可以继续浏览、按标题搜索和拖放外库笔记。',
+      'This device lacks the SQLite support required by the on-disk index. The plugin has switched to the sharded index so you can still browse, search note titles and drag notes.') });
+    const steps = el.createEl('ol');
+    steps.createEl('li', { text: tr('从 Obsidian 官网下载适合当前设备的最新桌面安装程序。',
+      'Download the latest desktop installer for this device from the official Obsidian website.') });
+    steps.createEl('li', { text: tr('退出 Obsidian，运行安装程序覆盖安装，再打开原来的库。',
+      'Quit Obsidian, run the installer over your existing installation, then reopen your vault.') });
+    steps.createEl('li', { text: tr('在「设置 → 常规」确认安装器版本已更新，再打开 External Vault。应用内检查更新不会更新安装器。',
+      'In Settings → General, confirm the installer version changed, then reopen External Vault. The in-app updater does not update the installer.') });
+    const actions = el.createDiv({ cls: 'ev-buttons' });
+    actions.createEl('a', { cls: 'external-link', text: tr('下载 Obsidian 安装程序', 'Download the Obsidian installer'),
+      attr: { href: 'https://obsidian.md/download', target: '_blank', rel: 'noopener noreferrer' } });
+    actions.createEl('button', { text: tr('继续使用分片索引', 'Continue with the sharded index') })
+      .addEventListener('click', () => this.close());
+  }
+
+  onClose() { this.contentEl.empty(); }
 }
 
 class ExternalFileImagePlugin extends obsidian.Plugin {
@@ -2329,12 +2417,12 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     // 预热外部文件名缓存，让裸 [[文件名]] 的 hover 预览能解析
     if (!this.isMobile) {
       const warmup = window.setTimeout(() => {
-        if (!this.settings.largeLibraryIndex) this.listExternalEntries().catch(() => {});
+        if (!this._largeIndex) this.listExternalEntries().catch(() => {});
       }, 1200);
       this.register(() => window.clearTimeout(warmup));
     }
 
-    console.log(LOG, 'loaded v1.12.22', 'md=', this.mdRel(), 'assets=', this.assetRel(),
+    console.log(LOG, 'loaded v1.12.23', 'md=', this.mdRel(), 'assets=', this.assetRel(),
       'TExternalFile=', !!(obsidian.TExternalFile));
   }
 
@@ -2812,8 +2900,17 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
 
   /** 读取库外文件列表：MD（含别名/附件数）+ 图片/PDF/其他文件，弹窗与侧边栏共用 */
   /** 面板/搜索入口：优先读持久化索引，秒开；后台再做增量刷新 */
-  async listExternalEntries() {
+  listExternalEntries() {
     const mdDir = this.externalMdDir();
+    if (this._legacyLoad && this._legacyLoad.root === mdDir) return this._legacyLoad.promise;
+    const promise = this.loadExternalEntries(mdDir).finally(() => {
+      if (this._legacyLoad?.promise === promise) this._legacyLoad = null;
+    });
+    this._legacyLoad = { root: mdDir, promise };
+    return promise;
+  }
+
+  async loadExternalEntries(mdDir) {
     if (!mdDir) return [];
     // 目录不存在（手机端没同步外库时很常见）：直接返回，别建一份空索引
     if (!fs.existsSync(mdDir)) return [];
@@ -2890,6 +2987,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
 
   startLargeIndex() {
     this.stopLargeIndex();
+    this._largeIndexError = null;
     if (!this.settings.largeLibraryIndex || this.isMobile) return;
     const legacy = this.externalIndexPath();
     const root = this.externalMdDir();
@@ -2900,15 +2998,45 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       const pluginDir = path.dirname(legacy);
       this._largeSupport = createLargeIndexSupport(require);
       const id = createHash('sha256').update(JSON.stringify([root, assets])).digest('hex').slice(0, 20);
-      this._largeIndex = this._largeSupport.openIndex({
+      const index = this._largeSupport.openIndex({
         root, assets, dbFile: path.join(pluginDir, 'large-index-data', id + '-v1.sqlite'),
-      }, (error) => this.dbg('磁盘索引不可用', error.message));
+      }, (error) => {
+        if (this._largeIndex === index) this.fallbackToLegacyIndex(error);
+      });
+      this._largeIndex = index;
       this._largePeriodicTimer = window.setInterval(() => this.reconcileLargeIndex(), 30 * 60 * 1000);
       this._largeRefTimer = window.setInterval(() => {
         this.finishPendingIndexRewrites().catch((e) => this.dbg('补齐引用失败', e.message));
       }, 5000);
     } catch (error) {
-      this.reportError(error);
+      this.fallbackToLegacyIndex(error);
+    }
+  }
+
+  fallbackToLegacyIndex(error) {
+    this.dbg('磁盘索引不可用，切换到分片索引', error.message);
+    this.stopLargeIndex();
+    this._largeIndexError = error;
+    this.startExternalWatcher();
+    this.markIndexStale();
+    this.listExternalEntries().then(() => this.refreshExternalPanels()).catch(() => {
+      this.refreshExternalPanels();
+    });
+    if (this._largeSupport?.isRuntimeIssue(error)) {
+      const showHelp = () => {
+        if (this._largeIndexError !== error || this._largeRuntimeHelpShown) return;
+        this._largeRuntimeHelpShown = true;
+        new LargeIndexRuntimeHelpModal(this.app).open();
+      };
+      const workspace = this.app?.workspace;
+      if (typeof workspace?.onLayoutReady === 'function') workspace.onLayoutReady(showHelp);
+      else showHelp();
+      return;
+    }
+    if (!this._largeFallbackNotified) {
+      this._largeFallbackNotified = true;
+      new obsidian.Notice(tr('当前设备的磁盘索引不可用，已自动切换到分片索引。',
+        'The on-disk index is unavailable on this device. Switched to the sharded index.'));
     }
   }
 
@@ -3237,6 +3365,8 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       try { watcher?.close(); } catch (e) { /* noop */ }
     }
     this._extWatcher = this._extAssetWatcher = null;
+    clearInterval(this._extPollTimer);
+    this._extPollTimer = null;
   }
 
   startExternalWatcher() {
@@ -3273,10 +3403,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
   startExternalPolling() {
     if (this._extPollTimer) return;
     this._extPollTimer = window.setInterval(() => this.markIndexStale(), this._largeIndex ? 300000 : 30000);
-    this.register(() => {
-      try { clearInterval(this._extPollTimer); } catch (e) { /* noop */ }
-      this._extPollTimer = null;
-    });
     this.dbg('外库目录改为定时校验（30 秒）');
   }
 
@@ -7165,8 +7291,8 @@ class ExternalFilesModal extends obsidian.Modal {
   }
 
   async load() {
-    if (this.plugin._largeIndex) {
-      this.index = this.plugin._largeIndex;
+    this.index = this.plugin._largeIndex;
+    if (this.index) {
       await this.loadIndexPage(0);
       return;
     }
@@ -7176,14 +7302,20 @@ class ExternalFilesModal extends obsidian.Modal {
 
   async loadIndexPage(offset) {
     const id = this.searchId = (this.searchId || 0) + 1;
+    const index = this.index;
+    if (!index) return;
     try {
-      const page = await this.index.request('search', this.query, true, offset, 80);
+      const page = await index.request('search', this.query, true, offset, 80);
       if (id !== this.searchId || this.stage !== 'list') return;
       this.files = page.rows;
       this.pageOffset = offset;
       this.pageNext = page.next;
       this.renderList();
-    } catch (e) { if (id === this.searchId) this.plugin.reportError(e); }
+    } catch (error) {
+      if (id !== this.searchId || this.stage !== 'list') return;
+      if (!this.plugin._largeIndex && this.plugin._largeIndexError) await this.load();
+      else this.plugin.reportError(error);
+    }
   }
 
   render() {
@@ -7557,16 +7689,24 @@ class ExternalFileImageSettingTab extends obsidian.PluginSettingTab {
 
     el.createEl('h2', { text: tr('库外文件图片 / 新建') });
 
-    new obsidian.Setting(el)
+    const largeIndexSetting = new obsidian.Setting(el)
       .setName(tr('外库磁盘索引', 'On-disk external vault index'))
-      .setDesc(tr('适合大型外库。开启后支持正文搜索、分页浏览和按需快速切换。',
-        'Enables full-text search, paged browsing and on-demand quick switching for large vaults.'))
+      .setDesc(this.plugin._largeIndexError
+        ? tr('当前设备正在使用分片索引。磁盘索引需要支持 SQLite FTS5 的桌面运行环境。',
+          'This device is using the sharded index. The on-disk index requires a desktop runtime with SQLite FTS5.')
+        : tr('适合大型外库。开启后支持正文搜索、分页浏览和按需快速切换。',
+          'Enables full-text search, paged browsing and on-demand quick switching for large vaults.'))
       .addToggle((toggle) => toggle.setValue(!!this.plugin.settings.largeLibraryIndex).onChange(async (value) => {
         await save('largeLibraryIndex', value);
         this.plugin.startLargeIndex();
         this.plugin.startExternalWatcher();
         this.plugin.refreshExternalPanels();
       }));
+    if (this.plugin._largeSupport?.isRuntimeIssue(this.plugin._largeIndexError)) {
+      largeIndexSetting.addButton((button) => button
+        .setButtonText(tr('查看解决办法', 'View solution'))
+        .onClick(() => new LargeIndexRuntimeHelpModal(this.app).open()));
+    }
 
     new obsidian.Setting(el)
       .setName(tr('语言'))
@@ -8039,7 +8179,14 @@ class CombinedSwitcherModal extends obsidian.SuggestModal {
           if (!q) out = out.concat(external).sort((a, b) => b.mtime - a.mtime);
           else if (external.length) out = out.slice(0, Math.min(out.length, this.limit / 2)).concat(external);
           out = out.slice(0, this.limit);
-        } catch (error) { this.plugin.dbg('快速切换查询外库失败', error.message); }
+        } catch (error) {
+          if (!this.plugin._largeIndex && this.plugin._largeIndexError) {
+            await this.plugin.listExternalEntries();
+            this.index = null;
+            this.items = this.plugin.switcherItems();
+            out = this.plugin.filterSwitcherItems(this.items, query, this.limit);
+          } else this.plugin.dbg('快速切换查询外库失败', error.message);
+        }
       }
       if (!out.length && q) {
         out.push({ kind: 'create', name: '创建「' + q + '」', path: '按下回车新建', query: q });
@@ -8654,10 +8801,13 @@ class ExternalVaultView extends obsidian.ItemView {
       await this.renderIndexPage(index);
       return;
     }
-    this.indexRenderId++;
+    const renderId = ++this.indexRenderId;
     this.viewIndex = null;
-    try { this.files = await this.plugin.listExternalEntries(); }
-    catch (e) { this.files = []; }
+    const files = await this.plugin.listExternalEntries().catch(() => []);
+    if (renderId !== this.indexRenderId || this.plugin._largeIndex || !this.listEl) return;
+    this.files = files;
+    const count = this.files.reduce((total, file) => total + Number(file.kind === 'md'), 0);
+    this.countEl?.setText(count.toLocaleString() + tr(' 篇'));
     this.renderList();
   }
 
@@ -8670,9 +8820,6 @@ class ExternalVaultView extends obsidian.ItemView {
     search.setPlaceholder(tr('搜索')).setValue(this.query);
     const countEl = head.createEl('span', { cls: 'ev-panel-count', text: '' });
     this.countEl = countEl;
-    if (!this.plugin._largeIndex) this.plugin.countVaultMd().then((n) => {
-      if (n >= 0 && countEl.isConnected && !this.plugin._largeIndex) countEl.setText(n + tr(' 篇'));
-    }).catch(() => {});
     search.onChange((value) => {
       this.query = value;
       window.clearTimeout(this.searchTimer);

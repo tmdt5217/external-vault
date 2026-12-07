@@ -4,6 +4,11 @@
 
 An Obsidian plugin for editing Markdown notes **outside your vault**: paste or drop images and get correct relative paths, create external notes from a template, and move notes together with their attachments in or out of the vault.
 
+## 1.12.23 更新
+
+- 设备缺少磁盘索引所需的 SQLite 支持时，插件自动切到分片索引，并弹窗说明如何下载安装程序、覆盖安装及核对安装器版本。可以直接打开 Obsidian 官网，或关闭提示继续使用分片索引。
+- 启动超时、进程失联和数据库不可用时也会自动回退。本次沿用现有索引格式和缓存，可复用当前设备的索引。
+
 ## 演示
 
 > 10 秒看懂：在库外笔记里粘贴截图 → 自动存到 `External Vault/attachments` 并写入相对路径 → 右键标签页「移入 Vault」，笔记和附件一起搬回库内，链接自动重写。
@@ -99,9 +104,14 @@ An Obsidian plugin for editing Markdown notes **outside your vault**: paste or d
 
 - **首次启用**：从外库中的 Markdown 在后台新建独立的 SQLite 索引，可中断后续建。现有分片缓存可供旧模式继续使用。已经有同一外库的 SQLite 索引时，打开后复用并校准。
 - **日常更新**：新增、修改和移动按路径更新。索引覆盖不足时保留源附件，并在索引补齐后更新待处理的引用。
-- **安装与兼容性**：后台索引代码已内置于 `main.js`。大库模式需要支持 SQLite FTS5 的 Node.js 运行环境，优先使用 Obsidian 的桌面运行环境。Mac 上也可使用本机兼容的 Node.js。
+- **安装与兼容性**：后台索引代码内置于 `main.js`。磁盘索引先尝试 Obsidian 的桌面运行环境，再尝试本机支持 SQLite FTS5 的 Node.js。两者都不可用时，当前设备会自动使用分片索引，仍可按标题、路径和别名搜索、打开和拖放笔记。磁盘索引的开关可继续同步给支持它的设备。
+- **运行中回退**：磁盘索引启动超时、连接断开、长期无响应或数据库无法使用时，侧栏、文件管理器和快速切换也会恢复到分片索引。该设备的回退状态只在当前会话生效。
 
 在 Mac 上用 **40 万篇合成短笔记**测试，建索引约 68 秒，SQLite 数据库及日志约 423 MiB。热索引查询首批结果的 P95 最高约 19 毫秒。实际耗时和体积随正文长度、链接数量和磁盘变化。
+
+### 发布前验证索引兼容性
+
+在仓库目录执行 `node --check main.js` 和 `node --test tests/sqlite-fallback.cjs`。在支持 `node:sqlite` 的 Node.js 上运行可以同时验证实际建索引、中文正文搜索和损坏数据库。模拟测试覆盖旧运行环境、切换到本机 Node.js、启动超时和运行中失联。GitHub Release 仍上传 `main.js`、`manifest.json` 和 `styles.css` 三个文件。
 
 ## 分片索引容量（旧模式实测）
 
