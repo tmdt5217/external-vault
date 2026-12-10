@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * external-vault  v1.12.23
+ * external-vault  v1.12.24
  *
  * 用途：Obsidian 1.14+ 编辑「仓库外的 Markdown 文件」时：
  *   1) 命令「新建库外 Markdown 文件」→ 在「库外 MD 目录」里创建 .md 并尝试打开
@@ -2422,7 +2422,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       this.register(() => window.clearTimeout(warmup));
     }
 
-    console.log(LOG, 'loaded v1.12.23', 'md=', this.mdRel(), 'assets=', this.assetRel(),
+    console.log(LOG, 'loaded v1.12.24', 'md=', this.mdRel(), 'assets=', this.assetRel(),
       'TExternalFile=', !!(obsidian.TExternalFile));
   }
 
@@ -6014,76 +6014,85 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     new TransferConfirmModal(this.app, this, direction, files, dir).open();
   }
 
-  /**
-   * 打开刚写进 vault 的笔记。
-   *
-   * 不能用 workspace.openLinkText：部分目标文件需要用 fs 直接写盘，
-   * Obsidian 的 metadataCache 要等文件监视器异步纳管才认识它。此时
-   * openLinkText 内部 getFirstLinkpathDest() 返回 null，会被当成「点了不存在的
-   * 双链」去 fileManager.createNewFile()，撞上磁盘上已存在的文件 →
-   * vault.create() 抛 "File already exists."，被 openLinkText 自己 catch 成黑色提示。
-   * 所以这里先等索引就绪，拿到 TFile 后走 leaf.openFile()，完全不碰创建逻辑。
-   */
-  async openImportedNote(rel, targetLeaf, importedFile) {
-    const ws = this.app.workspace;
+  /** 等 Obsidian 接管直接写盘的笔记，按准确路径取得库内文件。 */
+  async waitForImportedFile(rel) {
     const vault = this.app.vault;
     const find = () => {
-      try {
-        if (vault && typeof vault.getFileByPath === 'function') {
-          const f = vault.getFileByPath(rel);
-          if (f && f.path && !f.children) return f;
-        }
-        if (vault && typeof vault.getAbstractFileByPath === 'function') {
-          const f = vault.getAbstractFileByPath(rel);
-          if (f && f.path && !f.children) return f;
-        }
-        // 不再用 getFirstLinkpathDest：它按文件名模糊匹配，可能命中同名其他笔记
-      } catch (e) { /* noop */ }
-      return null;
+      const file = vault.getFileByPath?.(rel) || vault.getAbstractFileByPath?.(rel);
+      return file?.path === rel && !file.children ? file : null;
     };
-    let f = importedFile || find();
-    if (!f && vault && typeof vault.on === 'function') {
-      // 等 Obsidian 索引到新文件（比轮询可靠），最多 10 秒
-      f = await new Promise((resolve) => {
-        const ref = vault.on('create', (file) => {
-          if (file && file.path === rel) {
-            try { vault.offref(ref); } catch (e) { /* noop */ }
-            resolve(file);
-          }
-        });
-        window.setTimeout(() => {
-          try { vault.offref(ref); } catch (e) { /* noop */ }
-          resolve(null);
-        }, 10000);
+    const file = find();
+    if (file || typeof vault.on !== 'function') return file;
+    return new Promise((resolve) => {
+      const finish = (result) => {
+        window.clearTimeout(timer);
+        vault.offref(ref);
+        resolve(result);
+      };
+      const ref = vault.on('create', (created) => {
+        if (created?.path === rel && !created.children) finish(created);
       });
-    }
-    if (!f) {
-      this.dbg('新笔记未被索引，跳过自动打开：', rel);
-      return false;
-    }
-    try {
-      const leaf = targetLeaf || (typeof ws.getLeaf === 'function' ? ws.getLeaf(false) : null);
-      if (!leaf) return false;
-      // 用 setViewState 重建视图，清掉旧库外文件的历史，避免删源后标签变成「未打开文件」
-      if (typeof leaf.setViewState === 'function') {
-        const st = (leaf.view && typeof leaf.view.getState === 'function'
-          ? leaf.view.getState() : {}) || {};
-        await leaf.setViewState({
-          type: 'markdown',
-          state: Object.assign({}, st, { file: f.path }),
-          active: false,
-        });
-        // 校验真的切到了库内文件；没切成功就返回 false，让上层保留源文件
-        const v = leaf.view;
-        return !!(v && v.file && v.file.path === f.path);
+      const timer = window.setTimeout(() => finish(find()), 10000);
+      const indexed = find();
+      if (indexed) finish(indexed);
+    });
+  }
+
+  /** 先把所有打开源笔记的标签原地切到库内，再允许剪切源文件。 */
+  async retargetImportedTabs(plans, vRoot) {
+    const ws = this.app.workspace;
+    const bySource = new Map(plans.map((plan) => [path.resolve(plan.src), []]));
+    const sourceOf = (leaf) => {
+      const file = leaf.view?.file;
+      if (file) return externalAbsFromFile(file, this.app);
+      const state = leaf.getViewState?.();
+      return state?.type === 'markdown' ? normalizeFsPath(state.state?.file) : null;
+    };
+    ws.iterateAllLeaves((leaf) => {
+      const source = sourceOf(leaf);
+      if (source) bySource.get(path.resolve(source))?.push(leaf);
+    });
+    let retargeted = null;
+    for (const plan of plans) {
+      const source = path.resolve(plan.src);
+      const leaves = bySource.get(source);
+      if (!leaves.length) continue;
+      const rel = path.relative(vRoot, plan.dest).split(path.sep).join('/');
+      const file = plan.importedFile || await this.waitForImportedFile(rel);
+      if (!file) return false;
+      const active = ws.activeLeaf;
+      let failed = false;
+      for (const leaf of leaves) {
+        try {
+          if (sourceOf(leaf) !== source) continue;
+          if (typeof leaf.setViewState === 'function') {
+            const state = leaf.getViewState?.() || {};
+            await leaf.setViewState({
+              ...state,
+              type: 'markdown',
+              state: { ...(state.state || leaf.view?.getState?.()), file: file.path },
+              active: false,
+            });
+          } else {
+            await leaf.openFile(file, { active: false });
+          }
+          const opened = leaf.view?.file?.path || leaf.getViewState?.()?.state?.file;
+          if (opened !== file.path) failed = true;
+        } catch (error) {
+          failed = true;
+          this.dbg('切换到库内笔记失败', error.message);
+        }
       }
-      if (typeof leaf.openFile === 'function') {
-        await leaf.openFile(f);
-        const v = leaf.view;
-        return !!(v && v.file && v.file.path === f.path);
-      }
-    } catch (e) { this.dbg('打开新笔记失败', e && e.message); }
-    return false;
+      if (active && ws.activeLeaf !== active) ws.setActiveLeaf(active, { focus: false });
+      if (failed) return false;
+      retargeted = true;
+    }
+    // 等待目标索引期间可能又打开了源文件，剪切前再核对一次。
+    let hasSourceTab = false;
+    ws.iterateAllLeaves((leaf) => {
+      if (bySource.has(sourceOf(leaf))) hasSourceTab = true;
+    });
+    return hasSourceTab ? false : retargeted;
   }
 
   /**
@@ -6172,7 +6181,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const keptOutside = [];
     let skipped = '';
     let openedInPlace = false;
-    let waitingForImportedNote = false;
     const records = plans.map(({ src, dest }) => ({ src, dest }));
     const indexed = this._largeIndex;
     if (indexed) {
@@ -6185,6 +6193,15 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         skipped = '外库引用校验失败，已保留源文件：' + error.message;
       }
     }
+    if (direction === 'in' && !skipped) {
+      try {
+        const switched = await this.retargetImportedTabs(plans, vRoot);
+        openedInPlace = switched === true;
+        if (switched === false) skipped = '原标签未能全部切换到库内笔记，已保留库外源文件';
+      } catch (error) {
+        skipped = '切换原标签失败，已保留库外源文件：' + error.message;
+      }
+    }
     if (doMove && !skipped) {
       const destFiles = new Set(plans.map((p) => p.dest).concat(Array.from(assetMap.values())));
       // 删源前的最后一道闸：目标文件必须全部确实写盘，否则保留源文件
@@ -6193,20 +6210,9 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         skipped = '目标文件未写全，已保留源文件（未剪切）：' + missing[0];
         console.warn(LOG, skipped);
       } else {
-        // 源 MD 即将被移走：先关掉指向它的标签页，避免留下裂图/已删除标签页
-        let cutAllowed = true;
         if (typeof options.beforeRemove === 'function') {
-          try {
-            const switched = await options.beforeRemove(plans);
-            openedInPlace = switched === true;
-            waitingForImportedNote = direction === 'in' && switched === false;
-          }
+          try { openedInPlace = await options.beforeRemove(plans) === true; }
           catch (e) { this.dbg('转移前切换标签页失败', e.message); }
-          // 索引未就绪也照常剪切；标签等 Obsidian 索引到新文件后后台重定向
-          if (waitingForImportedNote) {
-            const relIn = path.relative(vRoot, plans[0].dest).split(path.sep).join('/');
-            this.watchForImportedNote(relIn, plans[0].src);
-          }
         }
         // 被其他笔记共用的附件只复制、保留原件，避免弄断别人的链接
         // 只剪切「库内」或「外部库」里的源；两个目录之外的附件（如 ../Pictures/photo.jpg）
@@ -6229,29 +6235,25 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         });
         const srcFiles = Array.from(new Set(plans.map((p) => p.src).concat(assetSources)))
           .filter((s) => !destFiles.has(s)); // 源与目标同路径时绝不删
-        if (cutAllowed) {
-          // 关闭废纸篓 = 直接 unlink：先留一份本地备份，保证「撤销上一次移动」可用
-          this._moveBackups = null;
-          // 非 macOS 时撤销找不到系统废纸篓里的文件，所以即使开了废纸篓也要备份
-          if (!this.settings.cutUseTrash || process.platform !== 'darwin') {
-            let dir = null;
-            try { dir = this.backupDirFor('move'); } catch (e) { dir = null; }
-            if (dir) {
-              const map = new Map();
-              srcFiles.forEach((f, i) => {
-                let st = null;
-                try { st = fs.statSync(f); } catch (e) { return; }
-                if (!st.isFile() || st.size > 32 * 1024 * 1024) return;
-                const b = this.backupFile(f, dir, i);
-                if (b) map.set(f, b);
-              });
-              if (map.size) this._moveBackups = map;
-            }
+        // 关闭废纸篓 = 直接 unlink：先留一份本地备份，保证「撤销上一次移动」可用
+        this._moveBackups = null;
+        // 非 macOS 时撤销找不到系统废纸篓里的文件，所以即使开了废纸篓也要备份
+        if (!this.settings.cutUseTrash || process.platform !== 'darwin') {
+          let dir = null;
+          try { dir = this.backupDirFor('move'); } catch (e) { dir = null; }
+          if (dir) {
+            const map = new Map();
+            srcFiles.forEach((f, i) => {
+              let st = null;
+              try { st = fs.statSync(f); } catch (e) { return; }
+              if (!st.isFile() || st.size > 32 * 1024 * 1024) return;
+              const b = this.backupFile(f, dir, i);
+              if (b) map.set(f, b);
+            });
+            if (map.size) this._moveBackups = map;
           }
-          cut = await cutSourceFiles(srcFiles, !!this.settings.cutUseTrash);
-        } else {
-          skipped = '库内新文件尚未被 Obsidian 索引，已保留库外源文件（未剪切）；确认标签正常后可手动删除';
         }
+        cut = await cutSourceFiles(srcFiles, !!this.settings.cutUseTrash);
       }
     }
 
@@ -6261,8 +6263,8 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const opened = openedInPlace;
 
     let moveLine;
-    if (!doMove) moveLine = '\n源文件已保留（只复制）';
-    else if (skipped) moveLine = '\n注意：' + skipped;
+    if (skipped) moveLine = '\n注意：' + skipped;
+    else if (!doMove) moveLine = '\n源文件已保留（只复制）';
     else moveLine = '\n源文件已剪切：移除 ' + cut.removed + ' 个' +
       (cut.trashed ? '（其中 ' + cut.trashed + ' 个进废纸篓）' : '') +
       (cut.failed.length ? '\n注意：' + cut.failed.length + ' 个源文件未能删除，仍留在原处（详见控制台）' : '');
@@ -6273,18 +6275,14 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const refLine = missingRefs
       ? '\n注意：' + missingRefs + ' 个附件引用找不到源文件，未搬运、链接保持原样（可用「修复：当前库外 MD 里的图片链接」补救）'
       : '';
-    const openLine = waitingForImportedNote
-      ? '\n新笔记已写入，但索引未就绪，未能自动打开；可在文件列表里手动打开'
-      : '';
     // 成功不提示：只有出现需要用户知道的问题时才弹摘要
-    const hasProblem = !!outsideLine || !!refLine || !!openLine || !!skipped ||
-      (doMove && cut.failed.length > 0);
+    const hasProblem = !!outsideLine || !!refLine || !!skipped || (doMove && cut.failed.length > 0);
     const summary = '已' + (direction === 'in' ? '转入库' : '移出库') + ' ' + plans.length +
       ' 篇笔记 + ' + assetMap.size + ' 个附件\n目标：' + mdDestDir +
       '\n附件：' + assetDestDir +
       (options.note ? '\n' + options.note : '') +
       (keep.size ? '\n已保留 ' + keep.size + ' 个源附件' : '') +
-      outsideLine + refLine + moveLine + openLine;
+      outsideLine + refLine + moveLine;
     if (hasProblem) new obsidian.Notice(summary, 10000);
     console.log(LOG, summary);
     if (missingRefs) console.warn(LOG, missingRefs + ' 个附件引用找不到源文件，链接未重写');
@@ -6309,23 +6307,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         })),
       };
       try { await this.saveData(this.settings); } catch (e) { /* noop */ }
-    }
-    // 移入后把原库外标签指向库内版本，避免标签被关闭或另开新标签
-    if (direction === 'in') {
-      for (const p of plans) {
-        const rel = path.relative(vRoot, p.dest).split(path.sep).join('/');
-        let tf = null;
-        try { tf = p.importedFile || this.app.vault.getFileByPath(rel) || this.app.vault.getAbstractFileByPath(rel); }
-        catch (e) { /* noop */ }
-        if (!tf || tf.children) continue;
-        const oldLeaf = this.findLeafByFile((f) => externalAbsFromFile(f, this.app) === p.src);
-        if (!oldLeaf) continue;
-        const prev = this.app.workspace.activeLeaf;
-        try { await oldLeaf.openFile(tf, { active: false }); } catch (e) { /* noop */ }
-        if (prev && prev !== oldLeaf) {
-          try { this.app.workspace.setActiveLeaf(prev, { focus: true }); } catch (e) { /* noop */ }
-        }
-      }
     }
     // 复用增量更新，让文件监听与转移完成时的面板刷新合并。
     try {
@@ -6714,42 +6695,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     } catch (e) { this.dbg('刷新多个编辑器内容失败', e.message); }
   }
 
-  /** 源 MD 被移走前，关掉指向它的标签页 */
-  /** 把打开某库外文件的标签重定向到库内文件，保持当前笔记不切换 */
-  /** 索引迟迟没就绪时，后台等 create 事件再把旧标签指向库内文件 */
-  watchForImportedNote(rel, srcAbs) {
-    try {
-      const ref = this.app.vault.on('create', async (f) => {
-        if (!f || f.path !== rel) return;
-        try { this.app.vault.offref(ref); } catch (e) { /* noop */ }
-        await this.retargetLeaves(srcAbs, f);
-      });
-      window.setTimeout(() => {
-        try { this.app.vault.offref(ref); } catch (e) { /* noop */ }
-      }, 60000);
-    } catch (e) { /* noop */ }
-  }
-
-  async retargetLeaves(srcAbs, targetFile) {
-    const ws = this.app.workspace;
-    const prev = ws.activeLeaf;
-    const targets = [];
-    ws.getLeavesOfType('markdown').forEach((leaf) => {
-      try {
-        const v = leaf.view;
-        const abs = v && v.file ? externalAbsFromFile(v.file, this.app) : null;
-        if (abs && path.resolve(abs) === path.resolve(srcAbs)) targets.push(leaf);
-      } catch (e) { /* noop */ }
-    });
-    for (const leaf of targets) {
-      try { await leaf.openFile(targetFile, { active: false }); } catch (e) { /* noop */ }
-    }
-    // openFile 完成后再恢复原来的活动标签，否则会被异步激活覆盖
-    if (prev && targets.indexOf(prev) === -1) {
-      try { ws.setActiveLeaf(prev, { focus: true }); } catch (e) { /* noop */ }
-    }
-  }
-
   detachLeaves(predicate) {
     const leaves = [];
     try {
@@ -6931,13 +6876,6 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       paths,
       moveSource: this.settings.contextMenuMoveSource,
       protectSharedAssets: true,
-      beforeRemove: async (plans) => {
-        const leaf = this.findLeafByFile((f) => externalAbsFromFile(f, this.app) === src);
-        const dest = plans && plans[0] && plans[0].dest;
-        if (!leaf || !dest) return null;
-        const rel = path.relative(vRoot, dest).split(path.sep).join('/');
-        return this.openImportedNote(rel, leaf, plans[0].importedFile);
-      },
       note: (this.settings.contextMenuUseDefaultAttachmentFolder
         ? '附件使用库内默认附件文件夹：' + (af.raw ||
           '（未配置，回退 ' + (String(this.settings.vaultAssetFolder || 'assets').trim() || 'assets') + '）')
