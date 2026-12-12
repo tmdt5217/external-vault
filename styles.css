@@ -139,7 +139,15 @@ span.cm-hmd-internal-link.ev-external-link .cm-underline,
 /* 「（外）」后缀已移除，仅保留红色区分 */
 
 /* 右侧边栏：库外文件面板 */
-.ev-panel { padding: 8px; }
+.workspace-leaf-content[data-type="external-vault-panel"] > .ev-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 8px;
+}
+.ev-panel > .ev-panel-toolbar-fallback,
+.ev-panel > .ev-panel-head { flex: none; }
 .ev-panel-head { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
 .ev-panel-search { flex: 1; min-width: 0; }
 .ev-panel-search .search-input-container::before { display: none; }
@@ -235,7 +243,13 @@ body:not(.is-mobile) .mod-left-split > .workspace-tabs ~
 .ev-panel-btn svg { width: 16px; height: 16px; }
 /* 列表复用 Obsidian 文件浏览器的结构类（nav-files-container / tree-item / nav-file-title），
    行高、缩进、hover、选中态全部由主题决定，和左侧文件列表保持一致 */
-.ev-panel-list { padding: 2px 0; }
+.ev-panel > .ev-panel-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior-y: contain;
+  padding: 2px 0;
+}
 .ev-more {
   padding: 6px 10px;
   font-size: 0.85em;
