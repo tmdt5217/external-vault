@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * external-vault  v1.12.25
+ * external-vault  v1.12.26
  *
  * 用途：Obsidian 1.14+ 编辑「仓库外的 Markdown 文件」时：
  *   1) 命令「新建库外 Markdown 文件」→ 在「库外 MD 目录」里创建 .md 并尝试打开
@@ -2422,7 +2422,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       this.register(() => window.clearTimeout(warmup));
     }
 
-    console.log(LOG, 'loaded v1.12.25', 'md=', this.mdRel(), 'assets=', this.assetRel(),
+    console.log(LOG, 'loaded v1.12.26', 'md=', this.mdRel(), 'assets=', this.assetRel(),
       'TExternalFile=', !!(obsidian.TExternalFile));
   }
 
@@ -6209,11 +6209,11 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       if (missing.length) {
         skipped = '目标文件未写全，已保留源文件（未剪切）：' + missing[0];
         console.warn(LOG, skipped);
-      } else {
-        if (typeof options.beforeRemove === 'function') {
-          try { openedInPlace = await options.beforeRemove(plans) === true; }
-          catch (e) { this.dbg('转移前切换标签页失败', e.message); }
-        }
+      } else if (typeof options.beforeRemove === 'function') {
+        try { openedInPlace = await options.beforeRemove(plans) === true; }
+        catch (e) { skipped = '切换原标签失败，已保留源文件：' + e.message; }
+      }
+      if (!skipped) {
         // 被其他笔记共用的附件只复制、保留原件，避免弄断别人的链接
         // 只剪切「库内」或「外部库」里的源；两个目录之外的附件（如 ../Pictures/photo.jpg）
         // 只复制并保留原件，避免移动一篇笔记把用户自己的图片删掉
@@ -6390,10 +6390,21 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     } catch (e) { return 0; }
   }
 
+  /** 后台标签可能尚未加载 MarkdownView，直接用其保存的文件路径。 */
+  fileForTab(leaf) {
+    const loaded = leaf?.view?.file;
+    if (loaded) return loaded;
+    const state = leaf?.getViewState?.();
+    const filePath = state?.state?.file;
+    if (state?.type !== 'markdown' || typeof filePath !== 'string' || !isMdPath(filePath)) return null;
+    return this.app.vault.getFileByPath(filePath);
+  }
+
   registerContextMenus() {
     const outMenus = new WeakSet();
     const inMenus = new WeakSet();
     const delMenus = new WeakSet();
+    const backgroundMenus = new WeakSet();
     const externalSources = ['tab-header', 'more-options', 'sidebar-context-menu'];
     const canAdd = (menu, seen) => {
       if (!this.settings.contextMenuEnabled) return false;
@@ -6476,7 +6487,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         if (!file || !isMdFileObject(file)) return;
         const external = isExternalTFile(file);
         // 第一张图：文件列表右键 → 移出 Vault
-        if (!external && source === 'file-explorer-context-menu') addMoveOut(menu, file);
+        if (!external && (source === 'file-explorer-context-menu' || source === 'tab-header')) addMoveOut(menu, file);
         // 第二张图：库外文件的标签页 / 更多选项右键 → 移入 Vault
         if (external && externalSources.indexOf(source) !== -1) {
           addMoveIn(menu, file);
@@ -6492,19 +6503,61 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       } catch (e) { this.dbg('files-menu 处理失败', e.message); }
     }));
 
-    this.registerEvent(this.app.workspace.on('leaf-menu', (menu, leaf) => {
+    const addTabActions = (menu, leaf) => {
       try {
-        const file = leaf && leaf.view && leaf.view.file;
+        const file = this.fileForTab(leaf);
         if (!file || !isMdFileObject(file)) return;
-        if (isExternalTFile(file)) {
+        const external = isExternalTFile(file);
+        if (external) {
           addMoveIn(menu, file);
           addDelete(menu, file);
         } else {
-          // 库内笔记的标签页右键：与文件列表一样提供「移出 Vault」
           addMoveOut(menu, file);
         }
+        if (leaf !== this.app.workspace.activeLeaf && canAdd(menu, backgroundMenus)) {
+          const filePath = external ? externalAbsFromFile(file, this.app) : file.path;
+          const items = [
+            [tr('复制笔记名称', 'Copy note name'), 'lucide-copy', file.basename || path.basename(file.path, path.extname(file.path))],
+            [external ? tr('复制文件路径', 'Copy file path') : tr('复制库内相对路径', 'Copy vault-relative path'),
+              'lucide-link', filePath],
+          ];
+          for (const [title, icon, value] of items) {
+            if (!value || menu.items?.some((item) => item.titleEl?.textContent === title)) continue;
+            menu.addItem((item) => item.setSection('action').setTitle(title).setIcon(icon)
+              .onClick(() => this.guard(() => navigator.clipboard.writeText(value))));
+          }
+        }
       } catch (e) { this.dbg('leaf-menu 处理失败', e.message); }
-    }));
+    };
+
+    this.registerEvent(this.app.workspace.on('leaf-menu', addTabActions));
+
+    // 不可见标签只有 onTabMenu，Obsidian 不会发 leaf-menu。
+    // 扩充原生菜单，保留固定标签、关闭其他标签等原有操作。
+    const leafPrototype = obsidian.WorkspaceLeaf?.prototype;
+    const openTabMenu = leafPrototype?.onOpenTabHeaderMenu;
+    if (typeof openTabMenu === 'function') {
+      const patched = function (...args) {
+        const leaf = this;
+        const view = leaf.view;
+        if (!view || leaf.isVisible?.()) return openTabMenu.apply(leaf, args);
+        const onTabMenu = view.onTabMenu;
+        const hadOwnMethod = Object.hasOwn(view, 'onTabMenu');
+        view.onTabMenu = function (menu) {
+          onTabMenu?.call(this, menu);
+          addTabActions(menu, leaf);
+        };
+        try { return openTabMenu.apply(leaf, args); }
+        finally {
+          if (hadOwnMethod) view.onTabMenu = onTabMenu;
+          else delete view.onTabMenu;
+        }
+      };
+      leafPrototype.onOpenTabHeaderMenu = patched;
+      this.register(() => {
+        if (leafPrototype.onOpenTabHeaderMenu === patched) leafPrototype.onOpenTabHeaderMenu = openTabMenu;
+      });
+    }
 
     // 编辑器右键：库内笔记直接插入库外文件链接（可多选）
     this.registerEvent(this.app.workspace.on('editor-menu', (menu, editor, view) => {
@@ -6758,13 +6811,13 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     return true;
   }
 
-  async openExternalInLeaf(leaf, abs) {
+  async openExternalInLeaf(leaf, abs, openState) {
     if (!leaf || typeof leaf.openFile !== 'function' || !abs) return false;
     try {
       const unix = String(abs).split(path.sep).join('/');
       const f = this.app.vault.getFileByPath('file:' + unix);
       if (!f) return false;
-      await leaf.openFile(f);
+      await leaf.openFile(f, openState);
       return true;
     } catch (e) {
       this.dbg('标签切换为库外文件失败', e.message);
@@ -6781,15 +6834,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     if (!valid.length) throw new Error('源文件不存在：' + targets[0].abs);
     this.flushOpenEditors(valid);
     const srcs = valid.map((t) => t.abs);
-    const srcSet = new Set(srcs);
-    const byRef = new Set(valid.map((t) => t.file));
     const vRoot = vaultRoot(this.app);
-    const matches = (f) => {
-      if (!f) return false;
-      if (byRef.has(f)) return true;
-      if (!vRoot || !f.path || isExternalTFile(f)) return false;
-      return srcSet.has(path.resolve(vRoot, String(f.path)));
-    };
     const targetVault = await this.pickTargetVault();
     if (!targetVault) return null; // 用户取消
     const mdDestDir = resolveVaultRelative(this.app, targetVault.mdDir);
@@ -6811,14 +6856,26 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       moveSource: this.settings.contextMenuMoveSource,
       protectSharedAssets: true,
       beforeRemove: async (plans) => {
-        if (!vRoot) return false;
+        const ws = this.app.workspace;
+        const active = ws.activeLeaf;
+        const destinations = new Map(plans.map(({ src, dest }) => [src, dest]));
+        const tabs = [];
+        ws.iterateAllLeaves((leaf) => {
+          const file = this.fileForTab(leaf);
+          if (!file || isExternalTFile(file)) return;
+          const dest = destinations.get(path.resolve(vRoot, file.path));
+          if (dest) tabs.push({ leaf, dest });
+        });
         let switched = false;
-        for (const p of plans || []) {
-          const leaf = this.findLeafByFile(
-            (f) => !isExternalTFile(f) && path.resolve(vRoot, String(f.path)) === p.src);
-          if (!leaf) continue;
-          const ok = await this.openExternalInLeaf(leaf, p.dest);
-          switched = switched || ok;
+        try {
+          for (const { leaf, dest } of tabs) {
+            if (!await this.openExternalInLeaf(leaf, dest, { active: false })) {
+              throw new Error('原标签未能切换到库外笔记');
+            }
+            switched = true;
+          }
+        } finally {
+          if (active && ws.activeLeaf !== active) ws.setActiveLeaf(active, { focus: false });
         }
         return switched;
       },

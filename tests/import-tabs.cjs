@@ -107,3 +107,39 @@ test('一个标签未切换成功时，库外原件仍供那个标签使用', as
   assert(fs.existsSync(src));
   assert(fs.existsSync(path.join(vaultRoot, '示例.md')));
 });
+
+test('后台标签从保存的路径解析文件，菜单只移出被右键点击的笔记', async () => {
+  const plugin = new Plugin();
+  const handlers = new Map();
+  const background = { path: 'folder/background.md', basename: 'background' };
+  const active = { view: { file: { path: 'active.md' } } };
+  plugin.settings = { contextMenuEnabled: true };
+  plugin.app = {
+    vault: { adapter: { basePath: os.tmpdir() }, getFileByPath: (rel) => rel === background.path ? background : null },
+    workspace: { activeLeaf: active, on: (name, handler) => handlers.set(name, handler) },
+  };
+  plugin.registerEvent = () => {};
+  plugin.guard = (fn) => fn();
+  const moved = [];
+  plugin.contextMoveOut = (files) => { moved.push(...files); };
+  plugin.registerContextMenus();
+  const leaf = { view: {}, getViewState: () => ({ type: 'markdown', state: { file: background.path } }) };
+  const menu = { items: [], addItem(build) {
+    const item = {
+      titleEl: {},
+      setTitle(title) { this.titleEl.textContent = title; return this; },
+      setIcon() { return this; },
+      setSection() { return this; },
+      onClick(fn) { this.click = fn; return this; },
+    };
+    build(item);
+    this.items.push(item);
+  } };
+  handlers.get('file-menu')(menu, background, 'tab-header');
+  handlers.get('leaf-menu')(menu, leaf);
+  handlers.get('leaf-menu')(menu, leaf);
+  assert.equal(menu.items.length, 3);
+  menu.items[0].click();
+  assert.deepEqual(moved, [background]);
+  assert.equal(plugin.app.workspace.activeLeaf, active);
+});
