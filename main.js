@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * external-vault  v1.12.28
+ * external-vault  v1.12.30
  *
  * 用途：Obsidian 1.14+ 编辑「仓库外的 Markdown 文件」时：
  *   1) 命令「新建库外 Markdown 文件」→ 在「库外 MD 目录」里创建 .md 并尝试打开
@@ -976,7 +976,7 @@ const WIKI_LINK_RE = /(!?)\[\[([^\]|#]+)([^\]]*)\]\]/g;
  * 支持 ![](path) / [](path) / ![[wiki]]。
  * 不动笔记双链（[[笔记]] / other.md）、网络 URL、file:// 外部链接、不存在的文件。
  */
-function collectLocalAssets(text, srcMdPath, app) {
+function collectLocalAssets(text, srcMdPath, app, onMissing) {
   const dir = path.dirname(srcMdPath);
   const items = [];
 
@@ -1011,9 +1011,11 @@ function collectLocalAssets(text, srcMdPath, app) {
     // wikilink 可能解析到另一篇 .md 笔记；笔记双链绝不搬走
     if (/\.(md|markdown)$/i.test(abs)) return null;
     try {
-      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
-    } catch (e) { return null; }
-    return abs;
+      if (fs.statSync(abs).isFile()) return abs;
+    } catch (e) { /* 未找到或无法访问 */ }
+    // 与搬运共用解析结果。无扩展名的普通笔记双链不属于附件。
+    if (onMissing && /\.[A-Za-z0-9]{1,8}$/.test(t)) onMissing(t);
+    return null;
   };
 
   let m;
@@ -1037,40 +1039,6 @@ function collectLocalAssets(text, srcMdPath, app) {
     });
   }
   return items.sort((a, b) => a.start - b.start);
-}
-
-/**
- * 统计「本地附件引用里找不到源文件」的个数。
- * collectLocalAssets 会静默跳过找不到的文件，转移后这些链接就是裂图；
- * 真剪切（不备份）时必须在摘要里提示，否则用户没有回退余地。
- */
-function countMissingAssetRefs(text, srcMdPath, app) {
-  const dir = path.dirname(srcMdPath);
-  let vRoot = null;
-  if (app) { try { vRoot = vaultRoot(app); } catch (e) { /* noop */ } }
-  const raws = [];
-  let m;
-  MD_LINK_RE.lastIndex = 0;
-  while ((m = MD_LINK_RE.exec(text)) !== null) raws.push(m[3]);
-  WIKI_LINK_RE.lastIndex = 0;
-  while ((m = WIKI_LINK_RE.exec(text)) !== null) raws.push(m[2]);
-  const exists = (p) => {
-    try { return fs.existsSync(p) && fs.statSync(p).isFile(); } catch (e) { return false; }
-  };
-  let n = 0;
-  for (const raw of raws) {
-    let t = String(raw || '').trim();
-    if (t.startsWith('<') && t.endsWith('>')) t = t.slice(1, -1);
-    if (!t || /^(https?:|data:|mailto:|obsidian:|file:|#)/i.test(t)) continue;
-    t = t.split('#')[0].split('?')[0].trim();
-    if (!t || /\.(md|markdown)$/i.test(t)) continue;
-    if (!/\.[A-Za-z0-9]{1,8}$/.test(t)) continue; // 双链、纯文字链接不算
-    try { t = decodeURIComponent(t); } catch (e) { /* noop */ }
-    if (exists(path.resolve(dir, t))) continue;
-    if (vRoot && exists(path.resolve(vRoot, t))) continue;
-    n += 1;
-  }
-  return n;
 }
 
 /** 把收集到的链接统一改写成「相对目标 MD 目录」的 Markdown 链接 */
@@ -1623,7 +1591,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       this.register(() => window.clearTimeout(warmup));
     }
 
-    console.log(LOG, 'loaded v1.12.28', 'md=', this.mdRel(), 'assets=', this.assetRel(),
+    console.log(LOG, 'loaded v1.12.30', 'md=', this.mdRel(), 'assets=', this.assetRel(),
       'TExternalFile=', !!(obsidian.TExternalFile));
   }
 
@@ -5053,16 +5021,16 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const assetMap = new Map(); // 源附件绝对路径 → 目标绝对路径
     const usedMd = new Set();
     const usedAsset = new Set();
-    let missingRefs = 0;
+    const missingLinks = [];
+    const readErrors = [];
     for (const src of mdPaths) {
       let content;
       try { content = await fs.promises.readFile(src, 'utf8'); }
-      catch (e) { console.warn(LOG, '读取失败', src, e.message); continue; }
+      catch (e) { readErrors.push(src + '（' + e.message + '）'); continue; }
       // 找不到源文件的附件引用会保持原样 → 转移后是裂图，真剪切前先记下来提示用户
       const sourceApp = isInsideVault(src, this.app) ? this.app : null;
-      missingRefs += countMissingAssetRefs(content, src, sourceApp);
       // 只有源在库内时才用 metadataCache 解析 wikilink，避免误把库内同名文件搬走
-      const items = collectLocalAssets(content, src, sourceApp);
+      const items = collectLocalAssets(content, src, sourceApp, name => missingLinks.push(path.basename(src) + ' → ' + name));
       for (const it of items) {
         if (!assetMap.has(it.abs)) {
           assetMap.set(it.abs, await allocName(assetDestDir, path.basename(it.abs), usedAsset, it.abs));
@@ -5071,7 +5039,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
       const dest = await allocName(mdDestDir, path.basename(src), usedMd);
       plans.push({ src, dest, content, items });
     }
-    if (!plans.length) throw new Error('没有可读取的 Markdown 文件');
+    if (!plans.length) throw new Error(['没有可读取的 Markdown 文件', ...readErrors].join('\n'));
 
     // 复用本次已经解析出的附件。只复制时，源附件天然保留，无需检查共享引用。
     const keep = doMove
@@ -5188,30 +5156,27 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     // 需要时用「复制路径」命令或右键菜单自己复制。
     const opened = openedInPlace;
 
-    let moveLine;
-    if (skipped) moveLine = '\n注意：' + skipped;
-    else if (!doMove) moveLine = '\n源文件已保留（只复制）';
-    else moveLine = '\n源文件已剪切：移除 ' + cut.removed + ' 个' +
-      (cut.trashed ? '（其中 ' + cut.trashed + ' 个进废纸篓）' : '') +
-      (cut.failed.length ? '\n注意：' + cut.failed.length + ' 个源文件未能删除，仍留在原处（详见控制台）' : '');
-    const outsideLine = keptOutside.length
-      ? '\n注意：' + keptOutside.length + ' 个附件在库内/外库之外，已复制但保留原件（' +
-        path.basename(keptOutside[0]) + (keptOutside.length > 1 ? ' 等' : '') + '）'
-      : '';
-    const refLine = missingRefs
-      ? '\n注意：' + missingRefs + ' 个附件引用找不到源文件，未搬运、链接保持原样（可用「修复：当前库外 MD 里的图片链接」补救）'
-      : '';
-    // 成功不提示：只有出现需要用户知道的问题时才弹摘要
-    const hasProblem = !!outsideLine || !!refLine || !!skipped || (doMove && cut.failed.length > 0);
-    const summary = '已' + (direction === 'in' ? '转入库' : '移出库') + ' ' + plans.length +
-      ' 篇笔记 + ' + assetMap.size + ' 个附件\n目标：' + mdDestDir +
-      '\n附件：' + assetDestDir +
-      (options.note ? '\n' + options.note : '') +
-      (keep.size ? '\n已保留 ' + keep.size + ' 个源附件' : '') +
-      outsideLine + refLine + moveLine;
-    if (hasProblem) new obsidian.Notice(summary, 10000);
-    console.log(LOG, summary);
-    if (missingRefs) console.warn(LOG, missingRefs + ' 个附件引用找不到源文件，链接未重写');
+    const missingRefs = missingLinks.length;
+    const destination = direction === 'in' ? '内库' : '外库';
+    const counts = plans.length + ' 篇笔记' + (assetMap.size ? '、' + assetMap.size + ' 个附件' : '');
+    const issues = [...(options.warnings || [])];
+    if (skipped) issues.push(skipped);
+    if (readErrors.length) issues.push('以下笔记读取失败，已跳过', ...readErrors);
+    if (missingRefs) issues.push(missingRefs + ' 处附件引用未找到源文件，原链接已保留', ...missingLinks);
+    if (cut.failed.length) issues.push('以下源文件未能移除，请核对目标文件后再处理',
+      ...cut.failed.map(f => f.path + '（' + f.message + '）'));
+    if (issues.length) {
+      const details = ['转移未全部完成（' + destination + '）', ...issues,
+        '目标目录：' + mdDestDir, '附件目录：' + assetDestDir];
+      if (missingRefs && direction === 'out') details.push('图片可尝试运行「修复：当前库外 MD 里的图片链接」');
+      console.warn(LOG, details.join('\n'));
+      if (issues.length > 8) details.splice(9, issues.length - 8, '其余详情见控制台');
+      new obsidian.Notice(details.join('\n'), 12000);
+    } else {
+      new obsidian.Notice((doMove ? '已移至' : '已复制到') + destination + ' · ' + counts, 2000);
+    }
+    this.dbg('转移结果', { mdDestDir, assetDestDir, counts, retained: keep.size + keptOutside.length,
+      removed: cut.removed, trashed: cut.trashed, note: options.note });
     if (doMove && cut.removed > 0) {
       this.settings.lastMove = {
         ts: Date.now(),
@@ -5737,9 +5702,8 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
     const ignored = rawCount - targets.length;
     if (ignored > 0) notes.push('已忽略 ' + ignored + ' 个非 Markdown 项（含文件夹）');
     if (srcs.length < targets.length) {
-      notes.push((targets.length - srcs.length) + ' 个源文件不存在，已跳过');
+      for (const t of targets) if (!valid.includes(t)) notes.push('源文件不存在，已跳过：' + t.abs);
     }
-    if (srcs.length > 1) notes.push('本次共 ' + srcs.length + ' 篇笔记');
     return this.executeTransfer(srcs, 'out', {
       paths,
       moveSource: this.settings.contextMenuMoveSource,
@@ -5768,7 +5732,7 @@ class ExternalFileImagePlugin extends obsidian.Plugin {
         }
         return switched;
       },
-      note: notes.join('\n'),
+      warnings: notes,
     });
   }
 

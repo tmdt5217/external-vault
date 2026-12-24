@@ -11,6 +11,10 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
 const obsidian = Object.fromEntries(
   ['Plugin', 'Modal', 'SuggestModal', 'FuzzySuggestModal', 'PluginSettingTab', 'ItemView', 'Notice']
     .map((name) => [name, class {}]));
+const notices = [];
+obsidian.Notice = class {
+  constructor(text, duration) { notices.push({ text, duration }); }
+};
 const window = { setTimeout, clearTimeout };
 const context = {
   module: { exports: {} }, window, Buffer, process, console: { ...console, log() {} },
@@ -83,6 +87,7 @@ test('移入时两个分栏和未加载的标签都原位指向同一个库内�
   plugin.app.workspace.activeLeaf = right;
   const result = await plugin.contextMoveIn(file);
 
+  assert.deepEqual(notices.at(-1), { text: '已移至内库 · 1 篇笔记', duration: 2000 });
   assert.equal(result.removed, 1);
   assert.equal(left.state.state.file, '示例.md');
   assert.equal(right.state.state.file, '示例.md');
@@ -101,6 +106,7 @@ test('一个标签未切换成功时，库外原件仍供那个标签使用', as
   const result = await plugin.contextMoveIn(file);
 
   assert.equal(result.removed, 0);
+  assert.match(notices.at(-1).text, /未全部完成[\s\S]*保留库外源文件/);
   assert.match(result.skipped, /保留库外源文件/);
   assert.equal(left.state.state.file, '示例.md');
   assert.equal(right.state.state.file, file.path);
@@ -143,3 +149,40 @@ test('后台标签从保存的路径解析文件，菜单只移出被右键点�
   assert.deepEqual(moved, [background]);
   assert.equal(plugin.app.workspace.activeLeaf, active);
 });
+
+for (const missing of [false, true]) {
+  test('移出时按实际解析结果统计四张短链接图片' + (missing ? '，只报告另一个缺失附件' : '，不误报'), async t => {
+    const { plugin, src, vaultRoot } = fixture(t);
+    const mdDestDir = path.dirname(src);
+    const assetDestDir = path.join(mdDestDir, 'attachments');
+    const note = path.join(vaultRoot, '材料', '签约.md');
+    fs.mkdirSync(path.dirname(note));
+    fs.mkdirSync(path.join(vaultRoot, '图片'));
+    const names = ['IMG_8043.png', 'Pasted image 01.png', 'Pasted image 02.png', 'Pasted image 03.png'];
+    for (const name of names) fs.writeFileSync(path.join(vaultRoot, '图片', name), name);
+    plugin.app.metadataCache = {
+      getFirstLinkpathDest(name) {
+        return names.includes(name) ? { path: '图片/' + name } : null;
+      },
+    };
+    fs.writeFileSync(note, [
+      ...names.map(name => '![[' + name + ']]'),
+      '![[IMG_8043.png|200]]', '[[另一篇笔记]]', '[说明](说明.md)',
+      '![](https://example.org/test.png)', missing ? '![[缺失.png]]' : '',
+    ].join('\n'));
+    const result = await plugin.executeTransfer([note], 'out', {
+      moveSource: false, paths: { vRoot: vaultRoot, mdDestDir, assetDestDir, relAssetDir: 'attachments' },
+    });
+    const notice = notices.at(-1);
+    if (missing) {
+      assert.match(notice.text, /签约.md → 缺失.png/);
+      assert.doesNotMatch(notice.text, /IMG_8043/);
+      assert.equal(notice.duration, 12000);
+    } else assert.deepEqual(notice, { text: '已复制到外库 · 1 篇笔记、4 个附件', duration: 2000 });
+    assert.equal(result.assets, 4);
+    assert.equal(result.missingRefs, Number(missing));
+    const output = fs.readFileSync(path.join(mdDestDir, '签约.md'), 'utf8');
+    assert.equal(output.includes('![[缺失.png]]'), missing);
+    for (const name of names) assert.equal(fs.readFileSync(path.join(assetDestDir, name), 'utf8'), name);
+  });
+}
